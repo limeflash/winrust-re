@@ -112,6 +112,7 @@ unsafe fn build_view(bar: &bars::BarCx) -> barui::View {
         unread: notify::with(|s| s.badge()).unwrap_or(0),
         dnd: notify::with(|s| s.dnd()),
         rec: if full { snip::rec_time() } else { None },
+        alarm: if full { alarms_live::pill() } else { None },
         desk_on: desk_on_for(bar),
         // the load capsule is the main bar's alone
         mon: if bar.main { load::segs(i18n::style::CPU_WIDGET.get(), i18n::style::RAM_WIDGET.get()) } else { Vec::new() },
@@ -142,6 +143,7 @@ unsafe fn build_live(bar: &bars::BarCx) -> barui::Live {
         search: open(ui::panel::Id::Search),
         qs: open(ui::panel::Id::Qs),
         cal: lit && cal,
+        alarm: open(ui::panel::Id::Alarms),
         lang: open(ui::panel::Id::Lang),
         tray: open(ui::panel::Id::Tray),
         task: open(ui::panel::Id::Task),

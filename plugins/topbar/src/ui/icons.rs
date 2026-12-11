@@ -42,3 +42,7 @@ pub const START_RADIUS: f32 = 1.8;
 
 /// Do not disturb: the moon in the bell's place on the clock and in the centre, filled or stroked.
 pub const MOON: &str = "M20 14.5A8 8 0 1 1 9.5 4 6.5 6.5 0 0 0 20 14.5z";
+
+/// The alarms (an alarm clock) and the timers (a stopwatch), from the alarms design.
+pub const ALARM: &str = "M12 20.5a7.5 7.5 0 1 0 0-15 7.5 7.5 0 0 0 0 15zM12 9.5V13l2.2 2.2M4.5 5.2l2.6-2M19.5 5.2l-2.6-2";
+pub const TIMER: &str = "M12 20.5a7.5 7.5 0 1 0 0-15 7.5 7.5 0 0 0 0 15zM12 10v3.5l2 1.5M9.5 2.5h5M12 2.5V5.5M18.2 7.3l1.3-1.3";

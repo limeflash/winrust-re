@@ -86,6 +86,10 @@ pub enum Id {
     Switch,
     /// A plain menu of the bar (right click on it, the clock, Win+X).
     Menu,
+    /// Alarms, timers and the stopwatch.
+    Alarms,
+    /// The card of an alarm or a timer that rings.
+    Ring,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

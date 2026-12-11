@@ -78,6 +78,8 @@ mod jumplist;
 mod wndproc;
 mod refresh;
 mod frame;
+mod alarms;
+mod alarms_live;
 mod load;
 use ui::bar::{self as barui, keys::*};
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*, qs::*, wins::*, appbar::*, icons::*, pins::*, fullscreen::*, snap::*, launch::*, jumplist::*, wndproc::*, refresh::*, frame::*};
@@ -284,6 +286,7 @@ unsafe fn tip_text(h: i32) -> String {
         TAPP => "Hidden icons".into(),
         TAPP2 => t!("Выбрать значки трея для этой панели", "Choose tray icons for this bar", ja: "このバーのトレイ アイコンを選択", pt: "Escolher ícones da bandeja para esta barra", zh: "选择此任务栏的托盘图标").into(),
         t if t > TAPP2 && t < TAPP2 + 100 => tray2_idx().get((t - TAPP2 - 1) as usize).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|i| i.tip.clone()))).unwrap_or_default(),
+        ALARM_I => alarms_live::pill_tip(),
         REC_I => t!("Остановить запись (Win+Shift+R)", "Stop and save (Win+Shift+R)", ja: "録画を停止して保存 (Win+Shift+R)", pt: "Parar e salvar (Win+Shift+R)", zh: "停止并保存 (Win+Shift+R)").into(),
         GEAR => t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置").into(),
         SHOWDESK if desk_on() => t!("Вернуть окна · Win+D · наведите, чтобы заглянуть", "Bring the windows back · Win+D · hover to peek", ja: "ウィンドウを元に戻す · Win+D · ポイントでプレビュー", pt: "Trazer as janelas de volta · Win+D · aponte para espiar", zh: "还原窗口 · Win+D · 悬停以预览").into(),
@@ -841,6 +844,7 @@ fn run() {
         }
         bars::sync(); // the bars of the other monitors, if the setting asks for them
         hist::init(hwnd);
+        alarms_live::init(); // the alarms ring from the bar: their store, and one timer for the next one due
         SetTimer(hwnd, 3, 250, None); // fullscreen watch
         windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000A, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0); // EVENT_SYSTEM_MOVESIZESTART..END
         // foreground, minimize start/end, create..hide, name, cloaked/uncloaked (2 = WINEVENT_SKIPOWNPROCESS). Not

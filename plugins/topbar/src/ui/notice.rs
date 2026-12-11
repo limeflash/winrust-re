@@ -140,6 +140,8 @@ impl Tween for Tw {
 /// A control of a card. The same words name them in the centre and in the pop-ups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
+    /// The alarms button of the header (`alhb`): it opens the alarms panel.
+    Alarms,
     Dnd,
     ClearAll,
     DndOff,
@@ -162,6 +164,7 @@ impl Hit {
     pub fn key(self) -> i32 {
         let id = |i: u64, k: i32| 10_000 + ((i & 0x00ff_ffff) as i32) * 16 + k;
         match self {
+            Hit::Alarms => -5,
             Hit::Dnd => -1,
             Hit::ClearAll => -2,
             Hit::DndOff => -3,
@@ -724,7 +727,10 @@ impl Centre {
         // the header: [title][unread] ... [Do not disturb][Clear all], 8 apart, 10 from the right edge
         let clear_w = if lay.any { m.width(t!("Очистить все", "Clear all", ja: "すべてクリア", pt: "Limpar tudo", zh: "全部清除"), Font::new(12.5, 500)).ceil() + 20.0 } else { 0.0 };
         let dnd_x = if lay.any { W - 10.0 - clear_w - 8.0 - 32.0 } else { W - 10.0 - 32.0 };
-        let mut hits = vec![Entry { rect: Rect::new(dnd_x, 10.0, 32.0, 32.0), hit: Hit::Dnd, group: None, scrolls: false }];
+        let mut hits = vec![
+            Entry { rect: Rect::new(dnd_x, 10.0, 32.0, 32.0), hit: Hit::Dnd, group: None, scrolls: false },
+            Entry { rect: Rect::new(dnd_x - 8.0 - 32.0, 10.0, 32.0, 32.0), hit: Hit::Alarms, group: None, scrolls: false },
+        ];
         if lay.any {
             hits.push(Entry { rect: Rect::new(W - 10.0 - clear_w, 10.0, clear_w, 32.0), hit: Hit::ClearAll, group: None, scrolls: false });
         }
@@ -858,6 +864,7 @@ impl Centre {
         let e = self.lay.hits.get(usize::try_from(id).ok()?)?;
         let on = self.snap.as_ref().is_some_and(|s| s.dnd);
         match e.hit {
+            Hit::Alarms => Some((t!("Будильники и таймеры", "Alarms and timers", ja: "アラームとタイマー", pt: "Alarmes e timers", zh: "闹钟和计时器").to_string(), e.rect)),
             Hit::Dnd => Some((if on { t!("Режим «Не беспокоить» включён", "Do not disturb is on", ja: "応答不可はオンです", pt: "Não perturbe está ativado", zh: "勿扰已开启") } else { t!("Не беспокоить", "Do not disturb", ja: "応答不可", pt: "Não perturbe", zh: "勿扰") }.to_string(), e.rect)),
             _ => None,
         }
@@ -881,6 +888,8 @@ impl Centre {
         let Some(e) = usize::try_from(id).ok().and_then(|i| self.lay.hits.get(i)).copied() else { return };
         let key = |gi: u32| self.lay.groups.get(gi as usize).map(|g| g.key.clone());
         match e.hit {
+            // SAFETY: the bar's own panel, opened once the centre has closed.
+            Hit::Alarms => cx.close_then(|| unsafe { crate::alarms_live::open_panel() }),
             Hit::Dnd => toggle_dnd(),
             Hit::DndOff => toggle_dnd(),
             Hit::ClearAll => notify::with(|s| s.clear_all(now)),
@@ -950,9 +959,19 @@ impl Centre {
             c.fill(chip, 10.0, Rgba::white(0.08));
             c.text(&snap.unread.to_string(), chip, Font::new(11.5, 600), CHIP, Align::Center);
         }
-        for e in lay.hits.iter().filter(|e| matches!(e.hit, Hit::Dnd | Hit::ClearAll)) {
+        for e in lay.hits.iter().filter(|e| matches!(e.hit, Hit::Alarms | Hit::Dnd | Hit::ClearAll)) {
             let over = hot(tw, on, e.hit, 0, 250);
             match e.hit {
+                Hit::Alarms => {
+                    // `alhb`: the accent at 16 %, the alarm clock in it; a dot while an alarm is on or a timer runs
+                    c.fill(e.rect, 10.0, ac.alpha(0.16 + 0.08 * over));
+                    c.icon(super::icons::ALARM, (e.rect.cx(), e.rect.cy()), 18.0, 1.8, ac.accent_text(), 0.0);
+                    if crate::alarms_live::active() {
+                        let (x, y) = (e.rect.x + e.rect.w - 5.0 - 3.5, e.rect.y + 5.0 + 3.5);
+                        c.circle(x, y, 5.5, Rgba::css(27, 28, 34, 1.0));
+                        c.circle(x, y, 3.5, ac);
+                    }
+                }
                 Hit::Dnd => {
                     let d = tw.go(Hit::Dnd.key(), 1, f32::from(snap.dnd), 250, EASE);
                     c.fill(e.rect, 9.0, LILAC.alpha(0.22 * d));
