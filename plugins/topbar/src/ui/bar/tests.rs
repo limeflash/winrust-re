@@ -21,6 +21,7 @@ fn view(apps: usize) -> View {
         unread: 0,
         dnd: false,
         rec: None,
+        alarm: None,
         desk_on: false,
         mon: Vec::new(),
         mon_graph: false,

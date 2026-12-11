@@ -48,6 +48,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         WIFI_I => wifi_toggle(), // right click: the network list
         VOL_I | BAT_I => quick_toggle(h),
         REC_I if left => snip::stop_rec(),
+        ALARM_I if left => alarms_live::toggle_panel(),
         CLOCK if left => cal_toggle(),
         CLOCK => {
             // right click: like Windows 11, a menu with the date and time and notification settings (#126)
@@ -256,6 +257,7 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             place_if_moved(hwnd);
         }
         WM_TIMER if wp == 12 => peek_tick(hwnd),
+        WM_TIMER if wp == alarms_live::ALARM_TIMER => alarms_live::tick(),
         WM_TIMER if wp == PULSE_TIMER => _ = InvalidateRect(hwnd, null(), 0),
         WM_TIMER if wp == drag_hover::HOVER_TIMER => drag_hover::tick(),
         WM_TIMER if wp == wins::SW_CLIP_TIMER => { ClipCursor(null()); } // the Alt+Tab switcher lets the pointer out of a game's clip (#194)
@@ -527,6 +529,10 @@ unsafe fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         // WinRust Settings set the main background: the current desktop shows it
         WM_COPYDATA if lp != 0 && (*(lp as *const Cds)).dw == winrust_common::deskwall::MAIN => return desks_wall::to_main() as LRESULT,
+        // the PC woke up (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC) or the clock was set: what fell due meanwhile rings
+        // once if it is a few minutes late at most, and the next wake-up is set from the new time
+        WM_POWERBROADCAST if hwnd == BAR.load(Relaxed) as HWND && matches!(wp, 7 | 0x12) => alarms_live::tick(),
+        WM_TIMECHANGE if hwnd == BAR.load(Relaxed) as HWND => alarms_live::tick(),
         // Windows' own Settings (or our Dark style tile) switched the theme: read it again and paint everything in it
         WM_SETTINGCHANGE if i18n::style::is_color_change(lp) => {
             if i18n::style::follow_system() {

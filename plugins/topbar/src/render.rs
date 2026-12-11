@@ -173,6 +173,8 @@ pub(crate) unsafe fn render(args: &[String]) {
     let (mut battery, mut tray, mut n_apps) = (false, 0usize, 8usize);
     let (mut unread, mut dnd) = (0usize, false);
     let mut rec_time = None::<String>;
+    // `alarm=next|idle|off|run|ring`: the alarms pill as it shows the next alarm, a running timer or a ring
+    let mut alarm_pill = None::<barui::AlarmPill>;
     let mut desk_on = false; // `deskon`: the windows are away, the show-desktop button is lit
     let (mut second, mut same) = (false, false); // a bar on another monitor (1920x1080): the lighter one, or with `same` the whole one
     let mut drag = None::<(usize, usize, f32)>; // `drag=<app>,<app>,<t>`: an app button carried `t` (0..1) of the way to another's place
@@ -192,6 +194,19 @@ pub(crate) unsafe fn render(args: &[String]) {
             Some(("apps", v)) => n_apps = v.parse().unwrap_or(8),
             Some(("unread", v)) => unread = v.parse().unwrap_or(0),
             Some(("rec", v)) => rec_time = Some(v.to_string()),
+            Some(("alarm", v)) => {
+                use barui::{AlarmPill, PillState};
+                alarm_pill = match v {
+                    "next" => Some(AlarmPill { state: PillState::Next, timer: false, text: "07:30".into() }),
+                    "next12" => Some(AlarmPill { state: PillState::Next, timer: false, text: "7:30 AM".into() }),
+                    "idle" => Some(AlarmPill { state: PillState::Idle, timer: false, text: String::new() }),
+                    "off" => Some(AlarmPill { state: PillState::Off, timer: false, text: String::new() }),
+                    "run" => Some(AlarmPill { state: PillState::Run, timer: true, text: "03:12 +1".into() }),
+                    "ring" => Some(AlarmPill { state: PillState::Ring, timer: false, text: "07:30".into() }),
+                    "done" => Some(AlarmPill { state: PillState::Ring, timer: true, text: "Done".into() }),
+                    _ => None,
+                };
+            }
             Some(("cpu", v)) => cpu = v.parse().ok(),
             Some(("ram", v)) => ram = v.parse().ok(),
             Some(("tray2", v)) => tray2 = v.parse().ok(),
@@ -259,6 +274,7 @@ pub(crate) unsafe fn render(args: &[String]) {
         unread,
         dnd,
         rec: if second && !same { None } else { rec_time },
+        alarm: if second && !same { None } else { alarm_pill },
         desk_on,
     };
     let still = barui::Live { now: 0, hot: NONE, press: NONE, ..Default::default() };
@@ -271,6 +287,7 @@ pub(crate) unsafe fn render(args: &[String]) {
         search: open == "search",
         qs: open == "qs",
         cal: open == "clock",
+        alarm: open == "alarm",
         lang: open == "lang",
         tray: open == "tray",
         task: open == "taskview",
@@ -469,8 +486,9 @@ pub(crate) unsafe fn render_panel(args: &[String]) {
             unsafe { item_icon(p, 32) as isize }
         });
         demo_notes(what == "popups", notes_arg, expand, reply_text, (dnd_flag, undo_flag), pops_arg, base);
+        crate::alarms_live::demo(|_| ()); // the header's alarms button shows the demo's alarms, not the user's
     }
-    let sandbox = what.starts_with("settings") || what == "toast" || what == "load" || what == "tray2" || notifying || lang_arg != "en"; // a language is the scratch folder's too
+    let sandbox = what.starts_with("settings") || what == "alarms" || what == "ring" || what == "toast" || what == "load" || what == "tray2" || notifying || lang_arg != "en"; // a language is the scratch folder's too
     if sandbox {
         // SAFETY: single-threaded at this point; the process only ever reads these settings from its own scratch folder.
         if !benchmarking { unsafe { std::env::set_var("ProgramData", std::env::temp_dir().join("topbar-render")) }; }
@@ -539,6 +557,7 @@ pub(crate) unsafe fn render_panel(args: &[String]) {
         unread: 0,
         dnd: false,
         rec: None,
+        alarm: (what == "alarms").then(|| barui::AlarmPill { state: barui::PillState::Next, timer: false, text: "07:30".into() }),
         desk_on: false,
     };
     let lit = barui::Live {
@@ -634,6 +653,7 @@ pub(crate) unsafe fn render_panel(args: &[String]) {
         ("menu", _) => at,
         ("quick" | "wifi", _) => WIFI_I,
         ("calendar" | "popups", _) => CLOCK,
+        ("alarms" | "ring", _) => ALARM_I,
         ("start", _) => 0,
         ("search", _) => SEARCH,
         ("settings" | "toast", _) => GEAR,
@@ -677,6 +697,16 @@ pub(crate) unsafe fn render_panel(args: &[String]) {
             })
         } else if what == "popups" {
             Box::new(ui::tray_popup::TrayPanel::new(demo_cells, |_, _, _| {})) // not shown: `render_popups` takes over
+        } else if what == "alarms" {
+            // the design's own alarms and timers at its made-up minute (Friday 11 December 2026, 7:24:10), in one of its states
+            let state = fm_state;
+            crate::alarms_live::demo(|s| crate::alarms_live::demo_state(s, state));
+            let room = if side == Side::Bottom { (p.rest.1 as f32 / scale) - 24.0 } else { screen_h - 24.0 };
+            Box::new(ui::alarms_panel::AlarmsPanel::new(side, room).in_state(state))
+        } else if what == "ring" {
+            let state = fm_state;
+            crate::alarms_live::demo(|s| crate::alarms_live::demo_ring(s, state == "timer"));
+            Box::new(ui::alarm_ring::RingCard::new())
         } else if what == "calendar" {
             let get = |k: &str| args.iter().find_map(|a| a.strip_prefix(k).and_then(|v| v.strip_prefix('=')));
             let today = get("today").and_then(parse_date).unwrap_or((2026, 11, 26));

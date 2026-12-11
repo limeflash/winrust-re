@@ -6,6 +6,8 @@ pub use winrust_ui::{gfx, anim};
 /// every panel in turn, gets room for a few frames, the others for one.
 pub const PANEL_LAYOUTS: usize = 512;
 pub const SMALL_LAYOUTS: usize = 128;
+pub mod alarm_ring;
+pub mod alarms_panel;
 pub mod bar;
 pub mod cal_popup;
 pub mod desk_menu;

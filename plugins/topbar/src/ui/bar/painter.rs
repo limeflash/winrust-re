@@ -251,7 +251,7 @@ fn button(c: &mut Canvas<'_>, it: &Item, lay: &Layout, v: &View, live: &Live, m:
     let a = m.val(it.key, BG, now);
     let power = it.kind == Kind::Power;
     let hover = if it.kind == Kind::Qs { matches!(live.hot, WIFI_I | VOL_I | BAT_I) } else { live.hot == it.key };
-    if a > 0.0 && it.kind != Kind::Rec {
+    if a > 0.0 && !matches!(it.kind, Kind::Rec | Kind::Alarm) {
         let base = if power { RED_HOVER } else { Rgba::white(1.0) };
         c.fill(r, 10.0, base.alpha(a));
     }
@@ -297,8 +297,40 @@ fn button(c: &mut Canvas<'_>, it: &Item, lay: &Layout, v: &View, live: &Live, m:
         Kind::Power => c.icon(icons::POWER, (cx, cy), 18.0, 1.9, ink, 0.0),
         Kind::Clock => clock(c, r, v, pal, dock, vert, (m, now)),
         Kind::Rec => rec_button(c, r, v, a, vert, now),
+        Kind::Alarm => alarm_pill(c, r, v, (a, live.alarm), pal, vert, now),
         Kind::App | Kind::ShowDesk | Kind::Mon => {}
     }
+}
+
+/// The alarms pill (`alpill`): radius 16; lit (`rgba(ink,.12)`) while its panel is open, an accent wash (16 %) while a timer runs
+/// or something rings; the glyph and the text in the accent then, in `--t1` for the next alarm, `--t3` otherwise. Ringing, it
+/// pulses (`alPulse`, opacity .55 at the middle of .9 s).
+fn alarm_pill(c: &mut Canvas<'_>, r: Rect, v: &View, (hover, open): (f32, bool), pal: &Palette, vert: bool, now: u64) {
+    let Some(p) = &v.alarm else { return };
+    let hot = matches!(p.state, PillState::Run | PillState::Ring);
+    let k = if p.state == PillState::Ring { breathe(now, 900, 0.55) } else { 1.0 };
+    let ink = match p.state {
+        PillState::Run | PillState::Ring => pal.accent.accent_text(),
+        PillState::Next => pal.text,
+        _ => T3,
+    };
+    c.faded(k, |c| {
+        if open {
+            c.fill(r, 16.0, Rgba::white(0.12));
+        } else if hot {
+            c.fill(r, 16.0, pal.accent.alpha(0.16));
+        }
+        if hover > 0.0 {
+            c.fill(r, 16.0, Rgba::white(hover));
+        }
+        let glyph = if p.timer { icons::TIMER } else { icons::ALARM };
+        if vert || p.text.is_empty() {
+            c.icon(glyph, (r.cx(), r.cy()), 15.0, 2.0, ink, 0.0);
+        } else {
+            c.icon(glyph, (r.x + 9.0 + 7.5, r.cy()), 15.0, 2.0, ink, 0.0);
+            c.text(&p.text, Rect::new(r.x + 9.0 + 15.0 + 6.0, r.y, r.w, r.h), FONT_PILL, ink, Align::Start);
+        }
+    });
 }
 
 /// The recording button: `rgba(229,72,77,.16)`, the time in `#ff9a9e`, a dot that pulses (`recPulse`, 1.3 s).

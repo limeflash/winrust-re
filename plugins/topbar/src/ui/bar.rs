@@ -36,6 +36,8 @@ pub mod keys {
     pub const POW_S: i32 = -16;
     /// The red button of a recording in progress, before the clock.
     pub const REC_I: i32 = -17;
+    /// The alarms pill, before the clock (and the recording button).
+    pub const ALARM_I: i32 = -18;
     /// The one quick-settings button around Wi-Fi, volume and battery.
     pub const SYS_GRP: i32 = -11;
     /// The two segments of the load capsule: the processor's and the memory's.
@@ -176,6 +178,29 @@ pub fn mon_tip_gap(sh: &Shape, size: u8) -> f32 {
     (14.0 - inside).max(3.0)
 }
 
+/// What the alarms pill says (the design's `alpill`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PillState {
+    /// No alarm is on: a dim bell.
+    Off,
+    /// An alarm is on, but not within a day: the bell alone.
+    Idle,
+    /// The next alarm within a day: its time.
+    Next,
+    /// A timer runs: its countdown on an accent wash.
+    Run,
+    /// Something rings: the pill pulses.
+    Ring,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlarmPill {
+    pub state: PillState,
+    /// A timer's (the stopwatch glyph) rather than an alarm's (the alarm clock).
+    pub timer: bool,
+    pub text: String,
+}
+
 /// Everything the bar shows.
 #[derive(Clone, Debug)]
 pub struct View {
@@ -210,6 +235,8 @@ pub struct View {
     pub dnd: bool,
     /// The time of the recording in progress (`0:24`): a red button with it stands before the clock.
     pub rec: Option<String>,
+    /// The alarms pill before the clock (the whole bar only; `None`: the settings hide it).
+    pub alarm: Option<AlarmPill>,
     /// The windows are away because of the show-desktop button: it is lit, and the next press brings them back.
     pub desk_on: bool,
     /// The load capsule before the tray's arrow: the processor's segment, the memory's, both or none (the main bar only).
@@ -233,6 +260,8 @@ pub struct Live {
     pub search: bool,
     pub qs: bool,
     pub cal: bool,
+    /// The alarms panel is open (the pill is lit).
+    pub alarm: bool,
     pub lang: bool,
     pub tray: bool,
     /// Task view is open.
@@ -267,6 +296,8 @@ pub enum Kind {
     Power,
     /// The recording button (`recbar`): a pulsing dot and the time; it stops the recording.
     Rec,
+    /// The alarms pill (`alpill`).
+    Alarm,
     Clock,
     /// The sliver at the far end (show the desktop): a glow from the edge and a pill; hovering it peeks at the desktop.
     ShowDesk,
@@ -307,6 +338,7 @@ const FONT_TIME: Font = Font::new(13.0, 600).tabular();
 const FONT_TIME_DOCK: Font = Font::new(14.0, 600).tabular();
 const FONT_DATE: Font = Font::new(12.0, 400).tabular();
 const FONT_REC: Font = Font::new(12.0, 600).tabular();
+const FONT_PILL: Font = Font::new(12.5, 600).tabular();
 const FONT_LANG_V: Font = Font::new(11.0, 600).tracking(0.03);
 const FONT_STACK: Font = Font::new(15.0, 600).tracking(0.01).tabular();
 
@@ -430,6 +462,14 @@ fn groups(g: &mut Gfx, v: &View, sh: &Shape, app_main: Option<f32>, clock_extra:
         right.push(b(Kind::Restart, POW_R, 0, 38.0, 40.0, 36.0));
         right.push(b(Kind::Power, POW_S, 0, 38.0, 40.0, 36.0));
         right.push(rsep());
+    }
+    if let Some(a) = v.alarm.as_ref().filter(|_| v.full) {
+        // `alpill`: 32 high, `padding: 0 11px 0 9px` around a 15 px glyph, 6 px and the text; 8 px each side without text (and
+        // always beside a side bar, which shows no text); 6 px before what follows
+        let w = if a.text.is_empty() { 8.0 + 15.0 + 8.0 } else { 9.0 + 15.0 + 6.0 + g.measure(&a.text, FONT_PILL) + 11.0 };
+        let mut cell = if vert { Cell::btn(Kind::Alarm, ALARM_I, 0, 32.0, bw) } else { Cell::btn(Kind::Alarm, ALARM_I, 0, w, 32.0) };
+        cell.ma = 6.0;
+        right.push(cell);
     }
     if let Some(t) = v.rec.as_ref().filter(|_| v.full) {
         // `recbar`: 30 high, `padding: 0 10px 0 9px`, an 8 px dot, 7 px gap, 6 px before the clock
@@ -970,7 +1010,7 @@ impl Bar {
             shadow_alpha,
             gone: hide >= 0.999 && live.hidden,
             busy: self.motion.running(now),
-            pulse: style::anim() == style::Anim::Full && (v.mon.iter().any(|s| s.pct >= MON_HOT) || (v.tray2 && v.blink.contains(&true))),
+            pulse: style::anim() == style::Anim::Full && (v.mon.iter().any(|s| s.pct >= MON_HOT) || (v.tray2 && v.blink.contains(&true)) || v.alarm.as_ref().is_some_and(|a| a.state == PillState::Ring)),
         };
         self.place = place;
         place
