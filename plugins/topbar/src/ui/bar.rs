@@ -466,7 +466,7 @@ fn groups(g: &mut Gfx, v: &View, sh: &Shape, app_main: Option<f32>, clock_extra:
     if let Some(a) = v.alarm.as_ref().filter(|_| v.full) {
         // `alpill`: 32 high, `padding: 0 11px 0 9px` around a 15 px glyph, 6 px and the text; 8 px each side without text (and
         // always beside a side bar, which shows no text); 6 px before what follows
-        let w = if a.text.is_empty() { 8.0 + 15.0 + 8.0 } else { 9.0 + 15.0 + 6.0 + g.measure(&a.text, FONT_PILL) + 11.0 };
+        let w = if a.text.is_empty() { 32.0 } else { 9.0 + 18.0 + 6.0 + g.measure(&a.text, FONT_PILL) + 11.0 };
         let mut cell = if vert { Cell::btn(Kind::Alarm, ALARM_I, 0, 32.0, bw) } else { Cell::btn(Kind::Alarm, ALARM_I, 0, w, 32.0) };
         cell.ma = 6.0;
         right.push(cell);

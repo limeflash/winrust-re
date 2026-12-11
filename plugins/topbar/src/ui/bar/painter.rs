@@ -325,10 +325,10 @@ fn alarm_pill(c: &mut Canvas<'_>, r: Rect, v: &View, (hover, open): (f32, bool),
         }
         let glyph = if p.timer { icons::TIMER } else { icons::ALARM };
         if vert || p.text.is_empty() {
-            c.icon(glyph, (r.cx(), r.cy()), 15.0, 2.0, ink, 0.0);
+            c.icon(glyph, (r.cx(), r.cy()), 18.0, 1.9, ink, 0.0); // the size of the tray icons beside it
         } else {
-            c.icon(glyph, (r.x + 9.0 + 7.5, r.cy()), 15.0, 2.0, ink, 0.0);
-            c.text(&p.text, Rect::new(r.x + 9.0 + 15.0 + 6.0, r.y, r.w, r.h), FONT_PILL, ink, Align::Start);
+            c.icon(glyph, (r.x + 9.0 + 9.0, r.cy()), 18.0, 1.9, ink, 0.0);
+            c.text(&p.text, Rect::new(r.x + 9.0 + 18.0 + 6.0, r.y, r.w, r.h), FONT_PILL, ink, Align::Start);
         }
     });
 }

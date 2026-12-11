@@ -128,6 +128,15 @@ pub(crate) fn autoupdate() -> Result<String, String> {
             Err(e) => log(&tf!("autoupdate: ОШИБКА {e}", "autoupdate: ERROR {e}", ja: "自動更新: エラー {e}", pt: "autoupdate: ERRO {e}", zh: "autoupdate: 错误 {e}")),
         }
     }
+    // the bar (and its hotkeys) still run the exe a swap moved aside (`.old`, kept while it runs): each is started again from the
+    // new one through its own logon task (the user's session and run level); before, a new bar came only with the next sign-in
+    for name in ["topbar", "reshell"] {
+        let moved = fs::read_dir(bar_dir()).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().to_lowercase().starts_with(&format!("{name}.exe.old")));
+        if moved && run("taskkill", &["/f", "/im", &format!("{name}.exe")]).is_ok() {
+            let _ = run("schtasks", &["/run", "/tn", name]);
+            log(&format!("autoupdate: {name} was restarted on its new exe"));
+        }
+    }
     drop(one); // the respawned copy below takes it
     // a new WinRust.exe was swapped in: it brings its plugins now (from_self), not at the next daily run
     if r.as_ref().is_ok_and(|m| m.contains("WinRust.exe")) {
