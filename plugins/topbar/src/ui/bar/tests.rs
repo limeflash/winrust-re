@@ -7,6 +7,7 @@ fn view(apps: usize) -> View {
         size: 1,
         align_left: false,
         start_left: false,
+        buttons: [true; 6],
         screen: (1440.0, 900.0),
         full: true,
         op: 0.85,
@@ -553,4 +554,26 @@ fn a_blinking_icon_of_a_lighter_bar_asks_for_the_slow_pulse() {
     assert!(b.frame(&v, &live(10_000)).pulse);
     assert!(!b.frame(&View { blink: vec![false, false], ..v.clone() }, &live(20_000)).pulse, "it stopped blinking");
     assert!(!b.frame(&View { tray2: false, ..v }, &live(30_000)).pulse, "the switch is off: the icon is not shown");
+}
+
+#[test]
+fn optional_buttons_follow_visibility_and_keep_overflow_safe() {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok() };
+    let mut g = Gfx::new(1.0).expect("direct2d");
+    for style in style::ALL {
+        for side in [Side::Bottom, Side::Left, Side::Right] {
+            for mask in 0u32..64 {
+                let v = View { style, side, buttons: std::array::from_fn(|i| mask & (1 << i) != 0), ..view(3) };
+                let sh = shape(v.style, v.side, v.size);
+                let lay = layout(&mut g, &v, &sh, sh.thick, Some(1440.0), 0.0);
+                for (i, key) in [GEAR, SEARCH, TASKVIEW, LANG, POW_R, POW_S].into_iter().enumerate() {
+                    assert_eq!(lay.rect_of(key).is_some(), v.buttons[i]);
+                }
+                assert!(lay.rect_of(0).is_some());
+                let crowded = View { start_left: true, ..View { apps: view(80).apps, ..v } };
+                let _ = layout(&mut g, &crowded, &sh, sh.thick, Some(800.0), 0.0);
+            }
+        }
+    }
 }

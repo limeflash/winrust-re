@@ -26,6 +26,7 @@ const DISK_MAP: &str = "M4 4h16v16H4zM12 4v16M12 11h8M4 14h8";
 /// What a row of the bar's own menu (a right click on an empty spot of the bar) does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Act {
+    BarSettings,
     Settings,
     Personalize,
     TaskManager,
@@ -42,6 +43,7 @@ enum Act {
 /// Disk, purge) are left out, so the action goes with its row instead of being found again by position.
 fn ctx_rows() -> Vec<(Item, Act)> {
     let mut rows = vec![
+        (Item::new(GEAR, t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置")), Act::BarSettings),
         (Item::new(GEAR, t!("Параметры Windows", "Windows Settings", ja: "Windows の設定", pt: "Configurações do Windows", zh: "Windows 设置")).keys(&["Win", "I"]), Act::Settings),
         (Item::new(PALETTE, t!("Персонализация", "Personalization", ja: "個人用設定", pt: "Personalização", zh: "个性化")), Act::Personalize),
         (Item::new(CHART, t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器")).keys(&["Ctrl", "Shift", "Esc"]).rule(), Act::TaskManager),
@@ -93,6 +95,7 @@ unsafe fn pick_clock(i: usize) {
 /// What a row of the bar's own menu does.
 unsafe fn ctx_act(a: Act) {
     match a {
+        Act::BarSettings => settings_toggle(),
         Act::Settings => open(&wide("ms-settings:")),
         Act::Personalize => open(&wide("ms-settings:personalization")),
         // with rtaskmgr-win32 installed this is our task manager; a full path because explorer.exe does not search PATH

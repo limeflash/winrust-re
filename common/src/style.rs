@@ -180,8 +180,16 @@ pub static RAM_WIDGET: Flag = Flag::new("widget-ram.txt", false);
 pub static LOAD_GRAPH: Flag = Flag::new("widget-graph.txt", false);
 /// The chosen tray icons are shown on the bars of the other monitors too.
 pub static TRAY_OTHER_MONITORS: Flag = Flag::new("tray-other-monitors.txt", false);
+/// Visibility of optional bar buttons; absent files preserve the existing layout.
+pub static SHOW_GEAR: Flag = Flag::new("show-gear.txt", true);
+pub static SHOW_SEARCH: Flag = Flag::new("show-search.txt", true);
+pub static SHOW_TASKVIEW: Flag = Flag::new("show-taskview.txt", true);
+pub static SHOW_INPUT_LANGUAGE: Flag = Flag::new("show-input-language.txt", true);
+pub static SHOW_RESTART: Flag = Flag::new("show-restart.txt", true);
+pub static SHOW_SHUTDOWN: Flag = Flag::new("show-shutdown.txt", true);
+pub static BAR_BUTTONS: [&Flag; 6] = [&SHOW_GEAR, &SHOW_SEARCH, &SHOW_TASKVIEW, &SHOW_INPUT_LANGUAGE, &SHOW_RESTART, &SHOW_SHUTDOWN];
 /// Every switch above, for a reset and for the renderer's scratch folder.
-pub static FLAGS: [&Flag; 7] = [&PRTSC_REGION, &ALTTAB_HOVER, &PREVIEW_ON_CLICK, &CPU_WIDGET, &RAM_WIDGET, &LOAD_GRAPH, &TRAY_OTHER_MONITORS];
+pub static FLAGS: [&Flag; 13] = [&PRTSC_REGION, &ALTTAB_HOVER, &PREVIEW_ON_CLICK, &CPU_WIDGET, &RAM_WIDGET, &LOAD_GRAPH, &TRAY_OTHER_MONITORS, &SHOW_GEAR, &SHOW_SEARCH, &SHOW_TASKVIEW, &SHOW_INPUT_LANGUAGE, &SHOW_RESTART, &SHOW_SHUTDOWN];
 
 /// Which windows get an app button on a bar, when there are several (%ProgramData%\WinRustpps-on.txt: `all` / `here`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

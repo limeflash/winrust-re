@@ -101,6 +101,7 @@ const GO_SYSTEM: i32 = 40;
 const GO_HELP: i32 = 41;
 /// The cross of the search field.
 const CLEAR: i32 = 42;
+const GO_BUTTONS: i32 = 43;
 const COLOR_ROW: i32 = 100; // + row
 const CHIP: i32 = 2000; // + row * 20 + chip (12 is "as in the theme")
 const OPACITY: i32 = 300;
@@ -114,7 +115,7 @@ const SIDE: i32 = 600;
 const SIZE: i32 = 610;
 const APPEARANCE: i32 = 670; // + 0 light, 1 dark, 2 auto
 const BEHAVIOR: i32 = 620; // + a switch of `toggle`, below SWITCHES
-const SWITCHES: i32 = 12;
+const SWITCHES: i32 = 18;
 const SHOW_ALL: i32 = 640;
 const APPS_ON: i32 = 650; // + 0 all bars, 1 where the window is
 const OTHER_BARS: i32 = 660; // + 0 like Windows 11, 1 the same as the main bar
@@ -141,6 +142,7 @@ pub enum Page {
     Lang,
     /// Where the bar is, its size, what it does and the bars of the other monitors.
     Layout,
+    Buttons,
     Widgets,
     Windows,
     Keys,
@@ -160,6 +162,7 @@ impl Page {
             "templates" => Self::Templates,
             "lang" => Self::Lang,
             "layout" => Self::Layout,
+            "buttons" => Self::Buttons,
             "widgets" => Self::Widgets,
             "windows" => Self::Windows,
             "keys" => Self::Keys,
@@ -545,7 +548,7 @@ impl SettingsPanel {
             Page::Colors => self.colors_page(&mut b, m),
             Page::Templates => self.templates_page(&mut b, m),
             Page::Lang => self.lang_page(&mut b, m),
-            Page::Layout | Page::Widgets | Page::Windows | Page::Keys | Page::System | Page::Help => self.cat_page(&mut b, m),
+            Page::Layout | Page::Buttons | Page::Widgets | Page::Windows | Page::Keys | Page::System | Page::Help => self.cat_page(&mut b, m),
             Page::Reset => self.confirm_page(&mut b, m, RESET, true),
             Page::Rollback => self.confirm_page(&mut b, m, TRASH, false),
             Page::Upd => self.upd_page(&mut b, m),
@@ -629,7 +632,7 @@ impl SettingsPanel {
             (GO_COLORS, PALETTE, t!("Цвета", "Colors", ja: "色", pt: "Cores", zh: "颜色"), String::new()),
             (GO_TEMPLATES, GRID, t!("Шаблоны", "Templates", ja: "テンプレート", pt: "Modelos", zh: "模板"), saved),
         ];
-        tiles.extend(self.cats().into_iter().filter(|c| c.page != Page::Help).map(|c| (c.go, c.icon, c.short, c.sum)));
+        tiles.extend(self.cats().into_iter().filter(|c| c.page != Page::Help && c.page != Page::Buttons).map(|c| (c.go, c.icon, c.short, c.sum)));
         tiles.push((GO_LANG, GLOBE, t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言"), lang().name().to_string()));
         for (i, (id, icon, label, sum)) in tiles.into_iter().enumerate() {
             let r = Rect::new(10.0 + (i % 2) as f32 * 189.0, 335.0 + (i / 2) as f32 * 64.0, 183.0, 58.0);
@@ -770,6 +773,7 @@ impl SettingsPanel {
                     rows: vec![
                         sw(BEHAVIOR, t!("Скрывать автоматически", "Hide automatically", ja: "自動的に隠す", pt: "Ocultar automaticamente", zh: "自动隐藏"), "", style::autohide()),
                         sw(if left_off { 0 } else { BEHAVIOR + 1 }, t!("Кнопки слева, как в Windows 10", "Buttons on the left, like Windows 10", ja: "ボタンを左に配置 (Windows 10 風)", pt: "Botões à esquerda, como no Windows 10", zh: "按钮靠左，如同 Windows 10"), left_sub, style::align_left() && !left_off),
+                        R::Link(GO_BUTTONS, Row::new(BAR_ICON, t!("Кнопки на панели", "Buttons on the bar", ja: "バーのボタン", pt: "Botões na barra", zh: "任务栏按钮")).chevron()),
                         sw(if dock { 0 } else { BEHAVIOR + 2 }, t!("Кнопка «Пуск» слева", "Start button on the left", ja: "スタートボタンを左に配置", pt: "Botão Iniciar à esquerda", zh: "开始按钮靠左"), start_sub, style::start_left() && !dock),
                     ],
                 },
@@ -937,7 +941,21 @@ impl SettingsPanel {
                 Grp { title: "", rows: vec![R::Link(GO_RESET, Row::new(RESET, t!("Сбросить всё по умолчанию…", "Reset everything to defaults…", ja: "すべて初期設定に戻す…", pt: "Restaurar tudo ao padrão…", zh: "将所有设置恢复默认…")).chevron().danger())] },
             ],
         };
-        vec![layout, widgets, windows, keys, system, help]
+        let buttons = Cat {
+            page: Page::Buttons, go: GO_BUTTONS, icon: BAR_ICON,
+            short: t!("Кнопки на панели", "Buttons on the bar", ja: "バーのボタン", pt: "Botões na barra", zh: "任务栏按钮"), title: t!("Кнопки на панели", "Buttons on the bar", ja: "バーのボタン", pt: "Botões na barra", zh: "任务栏按钮"),
+            sub: t!("Выберите видимые кнопки", "Choose which buttons are visible", ja: "表示するボタンを選択", pt: "Escolha os botões visíveis", zh: "选择显示的按钮"),
+            sum: String::new(),
+            groups: vec![Grp { title: "", rows: vec![
+                sw(BEHAVIOR + 12, t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置"), "", style::SHOW_GEAR.get()),
+                sw(BEHAVIOR + 13, t!("Поиск", "Search", ja: "検索", pt: "Pesquisa", zh: "搜索"), "", style::SHOW_SEARCH.get()),
+                sw(BEHAVIOR + 14, t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de tarefas", zh: "任务视图"), "", style::SHOW_TASKVIEW.get()),
+                sw(BEHAVIOR + 15, t!("Язык ввода", "Input language", ja: "入力言語", pt: "Idioma de entrada", zh: "输入语言"), "", style::SHOW_INPUT_LANGUAGE.get()),
+                sw(BEHAVIOR + 16, t!("Перезагрузка", "Restart", ja: "再起動", pt: "Reiniciar", zh: "重启"), "", style::SHOW_RESTART.get()),
+                sw(BEHAVIOR + 17, t!("Выключение", "Shutdown", ja: "シャットダウン", pt: "Desligar", zh: "关机"), "", style::SHOW_SHUTDOWN.get()),
+            ] }],
+        };
+        vec![layout, widgets, windows, keys, system, help, buttons]
     }
 
     /// What the search finds for `q` (lower case): the rows of every page whose label, second line, shortcut, options, group
@@ -1287,7 +1305,7 @@ impl Content for SettingsPanel {
         }
         let act = self.info.act;
         match id {
-            BACK => self.go(if self.page == Page::Reset { Page::Help } else { Page::Main }, false),
+            BACK => self.go(if self.page == Page::Reset { Page::Help } else if self.page == Page::Buttons { Page::Layout } else { Page::Main }, false),
             CLEAR => self.query.clear(),
             i if (THEME..THEME + 3).contains(&i) => {
                 style::set_style(style::ALL[(i - THEME) as usize]);
@@ -1307,6 +1325,7 @@ impl Content for SettingsPanel {
             GO_TEMPLATES => self.go(Page::Templates, true),
             GO_LANG => self.go(Page::Lang, true),
             GO_LAYOUT => self.go(Page::Layout, true),
+            GO_BUTTONS => self.go(Page::Buttons, true),
             GO_WIDGETS => self.go(Page::Widgets, true),
             GO_WINDOWS => self.go(Page::Windows, true),
             GO_KEYS => self.go(Page::Keys, true),
@@ -1505,6 +1524,11 @@ impl SettingsPanel {
                 } else {
                     t!("На других мониторах трей скрыт", "The tray is hidden on other monitors", ja: "ほかのモニターではトレイを非表示", pt: "Bandeja oculta nos outros monitores", zh: "其他显示器上已隐藏托盘")
                 }
+            }
+            12..=17 => {
+                let f = style::BAR_BUTTONS[n - 12];
+                f.set(!f.get());
+                return self.relook(cx);
             }
             _ => {
                 let on = !crate::stick();

@@ -424,7 +424,7 @@ pub(crate) unsafe fn remove_portable(name: &str, what: uninstall::Portable) {
 /// The search button.
 pub(crate) unsafe fn search_toggle() {
     ui::panel::toggle(ui::panel::Id::Search, || {
-        let a = anchor(SEARCH)?;
+        let a = anchor(if i18n::style::SHOW_SEARCH.get() { SEARCH } else { 0 })?;
         let screen_h = a.screen.1 as f32 / SCALE.get();
         Some((Box::new(ui::search_panel::SearchPanel::new(screen_h)), a))
     });

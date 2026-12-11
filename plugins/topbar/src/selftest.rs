@@ -115,6 +115,7 @@ fn view(style: Style, side: Side, apps: Vec<barui::AppView>) -> View {
         size: 1,
         align_left: false,
         start_left: false,
+        buttons: [true; 6],
         screen: (W as f32, H as f32),
         full: true,
         op: 0.85,

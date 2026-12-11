@@ -268,7 +268,7 @@ unsafe fn relayout(skip: isize) {
 }
 
 unsafe fn taskview_content(calm: bool, skip: isize) -> Option<(Box<dyn panel::Content>, panel::Anchor)> {
-    let a = anchor(TASKVIEW)?;
+    let a = anchor(if i18n::style::SHOW_TASKVIEW.get() { TASKVIEW } else { 0 })?;
     let (desks, cur) = vdesk::desktops();
     let mut v: Vec<HWND> = Vec::new();
     EnumWindows(Some(collect), &mut v as *mut _ as LPARAM); // z-order: the active window first

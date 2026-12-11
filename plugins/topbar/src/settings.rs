@@ -15,7 +15,7 @@ static AUTO: AtomicU8 = AtomicU8::new(0);
 /// The gear was clicked: open the settings panel above it, or close it.
 pub(crate) unsafe fn settings_toggle() {
     ui::panel::toggle(ui::panel::Id::Bar, || {
-        let a = anchor(GEAR)?;
+        let a = anchor(if i18n::style::SHOW_GEAR.get() { GEAR } else { 0 })?;
         thread::spawn(auto_update_read); // Task Scheduler is slow to answer: the panel shows the switch when it knows
         Some((Box::new(SettingsPanel::new(info(), i18n::style::themes(), Page::Main)), a))
     });
@@ -150,7 +150,7 @@ fn act(a: Act) {
 /// follows the bar.
 unsafe fn relook() {
     bars::sync(); // every bar: the place and size, and the bars of the other monitors that the settings ask for or no longer do
-    if let Some(a) = anchor(GEAR) {
+    if let Some(a) = anchor(if i18n::style::SHOW_GEAR.get() { GEAR } else { 0 }) {
         ui::panel::reanchor(ui::panel::Id::Bar, a);
     }
 }

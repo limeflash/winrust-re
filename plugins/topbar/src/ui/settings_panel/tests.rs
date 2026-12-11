@@ -59,13 +59,14 @@ fn ids(groups: &[Grp]) -> Vec<i32> {
 fn every_setting_of_the_old_pages_is_on_a_page() {
     let p = panel(Page::Main, 0);
     let cats = p.cats();
-    assert_eq!(cats.iter().map(|c| c.page).collect::<Vec<_>>(), [Page::Layout, Page::Widgets, Page::Windows, Page::Keys, Page::System, Page::Help]);
+    assert_eq!(cats.iter().map(|c| c.page).collect::<Vec<_>>(), [Page::Layout, Page::Widgets, Page::Windows, Page::Keys, Page::System, Page::Help, Page::Buttons]);
     let on = |page: Page| ids(&cats.iter().find(|c| c.page == page).unwrap().groups);
     // (a switch that the dock or a vertical bar greys out answers 0, so the count is what is asserted for those)
-    assert_eq!(on(Page::Layout).len(), 8); // position, size; hide, buttons left, Start left; all displays, apps on, other bars
+    assert_eq!(on(Page::Layout).len(), 9); // position, size; hide, buttons left, Start left; all displays, apps on, other bars
     for id in [SIDE, SIZE, BEHAVIOR, SHOW_ALL, APPS_ON, OTHER_BARS] {
         assert!(on(Page::Layout).contains(&id), "{id}");
     }
+    assert_eq!(on(Page::Buttons), (BEHAVIOR + 12..BEHAVIOR + 18).collect::<Vec<_>>());
     assert_eq!(on(Page::Widgets)[..2], [BEHAVIOR + 8, BEHAVIOR + 9]); // processor, memory; then the graph and the other monitors' tray
     assert_eq!((on(Page::Widgets).len(), on(Page::Widgets)[3]), (4, BEHAVIOR + 11));
     assert_eq!(on(Page::Windows), [BEHAVIOR + 4, TILE, BEHAVIOR + 3, BEHAVIOR + 5, BEHAVIOR + 6, ANIM]);
