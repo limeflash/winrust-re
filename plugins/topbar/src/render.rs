@@ -486,8 +486,9 @@ pub(crate) unsafe fn render_panel(args: &[String]) {
             unsafe { item_icon(p, 32) as isize }
         });
         demo_notes(what == "popups", notes_arg, expand, reply_text, (dnd_flag, undo_flag), pops_arg, base);
+        crate::alarms_live::demo(|_| ()); // the header's alarms button shows the demo's alarms, not the user's
     }
-    let sandbox = what.starts_with("settings") || what == "toast" || what == "load" || what == "tray2" || notifying || lang_arg != "en"; // a language is the scratch folder's too
+    let sandbox = what.starts_with("settings") || what == "alarms" || what == "ring" || what == "toast" || what == "load" || what == "tray2" || notifying || lang_arg != "en"; // a language is the scratch folder's too
     if sandbox {
         // SAFETY: single-threaded at this point; the process only ever reads these settings from its own scratch folder.
         if !benchmarking { unsafe { std::env::set_var("ProgramData", std::env::temp_dir().join("topbar-render")) }; }

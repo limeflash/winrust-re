@@ -494,7 +494,7 @@ impl AlarmsPanel {
                 Tab::Timers => self.body_timers(&mut body, &st, now, top),
                 Tab::Stopwatch => self.body_stopwatch(&mut body, &st, now, top),
             }
-        } + 12.0;
+        } + 12.0 + if self.snack.is_some() { 50.0 } else { 0.0 }; // room under the list for the note, which stands over it
         let view_h = content.min(max_body).min((self.room - head_h).max(120.0));
         self.scroll = self.scroll.clamp(0.0, (content - view_h).max(0.0));
         let (bn, bh) = (body.n, body.hits);
