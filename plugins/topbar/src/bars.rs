@@ -688,7 +688,7 @@ mod tests {
                 (r.cx() as i32, r.cy() as i32)
             };
             assert_eq!(hit(&l, cx, cy), CLOCK);
-            assert_eq!(hit(&m, cx, cy), NONE, "the main bar has other things there");
+            assert_ne!(hit(&m, cx, cy), CLOCK, "the main bar has other things there (what depends on the widgets switched on)");
             l.hot.set(CLOCK);
             assert_eq!((l.hot.get(), m.hot.get()), (CLOCK, NONE), "hover is per bar");
             // which bar a question is about
