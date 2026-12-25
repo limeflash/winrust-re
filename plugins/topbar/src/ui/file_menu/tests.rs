@@ -351,18 +351,26 @@ fn the_keys_a_row_names_are_chords_and_do_what_they_say_while_the_menu_is_open()
 #[test]
 fn f2_renames_and_delete_deletes_from_the_tiles_when_the_menu_has_them() {
     let mut m = menu_with(text_rows(), full_rows(), 5);
+    m.quick[0].d = crate::filemenu::CUT;
+    m.quick[1].d = crate::filemenu::COPY;
     m.quick[2].act = Do::Ours(Act::Rename);
     let got = Rc::new(RefCell::new(Vec::new()));
     let g = Rc::clone(&got);
     let hooks = Hooks { pick: Box::new(move |d| g.borrow_mut().push(d.clone())), fill: Box::new(|_| {}) };
     let mut p = FileMenu::new(m, env(), hooks, Rc::new(RefCell::new(Vec::new())));
     let mut cx = Cx::default();
+    assert!(p.key_with(0x58, (true, false, false), &mut cx)); // Ctrl+X -> Cut tile
+    cx.run_for_test();
+    let mut cx = Cx::default();
+    assert!(p.key_with(0x43, (true, false, false), &mut cx)); // Ctrl+C -> Copy tile
+    cx.run_for_test();
+    let mut cx = Cx::default();
     assert!(p.key(0x71, &mut cx));
     cx.run_for_test();
     let mut cx = Cx::default();
     p.key(0x2E, &mut cx); // Delete: the danger tile
     cx.run_for_test();
-    assert_eq!(*got.borrow(), vec![Do::Ours(Act::Rename), Do::Shell(5)]);
+    assert_eq!(*got.borrow(), vec![Do::Shell(1), Do::Shell(2), Do::Ours(Act::Rename), Do::Shell(5)]);
 }
 
 /// A frame at `now` with the pointer on `hover`, as the host makes one.

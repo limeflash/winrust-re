@@ -631,8 +631,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let cx = with(|h| h.popup.as_mut().map(|p| p.button(x, y, b))).flatten();
             if let Some(cx) = cx {
                 with(|h| h.frame(now()));
-                // a held item (a slider) follows the pointer beyond the window
-                if with(|h| h.popup.as_ref().is_some_and(Popup::pressed)).unwrap_or(false) {
+                // a held item (a slider) follows the pointer beyond the window; skip capture if the click is closing the panel
+                if !cx.close && with(|h| h.popup.as_ref().is_some_and(Popup::pressed)).unwrap_or(false) {
                     // SAFETY: capturing the mouse for our own window.
                     unsafe { SetCapture(hwnd) };
                 }

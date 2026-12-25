@@ -617,6 +617,7 @@ dependencies = [
  "embed-resource",
  "sevenz-rust2",
  "windows",
+ "windows-collections",
  "windows-core",
  "windows-sys",
  "winrust-common",

@@ -17,7 +17,7 @@
 //! `false` from [`offer`] (no bar, or one that does not answer) leaves the caller to show the old menu.
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::c_void,
     path::{Path, PathBuf},
     sync::{
@@ -560,14 +560,47 @@ enum Late {
     Failed,
 }
 
-/// Collects the command IDs of any shell `properties` items so they run on the long-lived UI STA thread instead of a dying worker.
-fn collect_props(items: &[ShellItem], out: &mut HashSet<u32>) {
+/// Shell menu verbs intercepted on the UI STA thread instead of invoking `IContextMenu` on the short-lived `CoInitializeEx`-only worker.
+///
+/// - `properties`: `InvokeCommand` on a dying worker tears down the COM apartment before the modeless property sheet finishes unmarshaling.
+/// - `cut` / `copy`: `CDefFolderMenu`'s clipboard handlers silently no-op (`S_OK`, empty clipboard) without `OleInitialize` on the calling thread.
+/// - `delete`: running `crate::undo::recycle` on the UI thread matches the `Del` key, keeps modal dialogs owned by the active window, and records `Ctrl+Z` undo.
+/// - `Windows.ModernShare`: standalone `IContextMenu::InvokeCommand` fails with `ERROR_INVALID_WINDOW_HANDLE` (`0x80070578`); WinRT `IDataTransferManagerInterop` works directly on the window's UI thread even without `explorer.exe`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnVerb {
+    Props,
+    Cut,
+    Copy,
+    Delete,
+    Share,
+}
+
+fn own_verb(verb: &str) -> Option<OwnVerb> {
+    if verb.eq_ignore_ascii_case("properties") {
+        Some(OwnVerb::Props)
+    } else if verb.eq_ignore_ascii_case("cut") {
+        Some(OwnVerb::Cut)
+    } else if verb.eq_ignore_ascii_case("copy") {
+        Some(OwnVerb::Copy)
+    } else if verb.eq_ignore_ascii_case("delete") {
+        Some(OwnVerb::Delete)
+    } else if verb.eq_ignore_ascii_case("Windows.ModernShare") {
+        Some(OwnVerb::Share)
+    } else {
+        None
+    }
+}
+
+/// Collects command IDs for shell verbs that must run on the UI STA thread rather than the `shell-menu` worker.
+fn collect_own(items: &[ShellItem], out: &mut HashMap<u32, OwnVerb>) {
     for it in items {
-        if it.id != 0 && it.verb.eq_ignore_ascii_case("properties") {
-            out.insert(it.id);
+        if it.id != 0
+            && let Some(v) = own_verb(&it.verb)
+        {
+            out.insert(it.id, v);
         }
         if let filemenu::Sub::Items(children) = &it.sub {
-            collect_props(children, out);
+            collect_own(children, out);
         }
     }
 }
@@ -580,12 +613,13 @@ struct Live {
     paths: Vec<PathBuf>,
     worker: Option<Worker>,
     late: Late,
-    props: HashSet<u32>,
+    own: HashMap<u32, OwnVerb>,
 }
 
 thread_local! {
     static SESSION: RefCell<Option<Live>> = const { RefCell::new(None) };
     static OFFERING: Cell<bool> = const { Cell::new(false) };
+    static SHARE_REG: RefCell<Option<(windows::ApplicationModel::DataTransfer::DataTransferManager, i64)>> = const { RefCell::new(None) };
 }
 static NEXT: AtomicU32 = AtomicU32::new(1);
 
@@ -610,7 +644,7 @@ impl Live {
                     if !matches!(self.late, Late::Waiting) { continue; }
                     match items {
                         Some(items) => {
-                            collect_props(&items, &mut self.props);
+                            collect_own(&items, &mut self.own);
                             self.late = Late::Ready(items.clone());
                             out.push((MORE_SUB, items));
                         }
@@ -621,7 +655,7 @@ impl Live {
                     }
                 }
                 Reply::Sub(h, items) => {
-                    collect_props(&items, &mut self.props);
+                    collect_own(&items, &mut self.own);
                     out.push((h, items));
                 }
             }
@@ -693,11 +727,11 @@ fn offer_now(hw: *mut c_void, dir: &Path, paths: &[PathBuf], key_at: Option<(i32
     if one && !crate::recycle::is_bin(&paths[0]) { flags |= rq::CAN_RENAME; }
     if one && paths[0].is_dir() && crate::pins::pins().contains(&paths[0]) { flags |= rq::PINNED; }
     let id = new_session();
-    let mut props = HashSet::new();
-    collect_props(&items, &mut props);
+    let mut own = HashMap::new();
+    collect_own(&items, &mut own);
     let req = Request { session: id, at, flags, paths: paths.iter().map(|p| p.to_string_lossy().into_owned()).collect(), items };
     // kept before the bar is asked: its first message back can come while it is still answering
-    SESSION.set(Some(Live { since: Instant::now(), id, dir: dir.to_path_buf(), paths: paths.to_vec(), worker, late, props }));
+    SESSION.set(Some(Live { since: Instant::now(), id, dir: dir.to_path_buf(), paths: paths.to_vec(), worker, late, own }));
     // SAFETY: a timer of the window that is handling the click: it drains what the worker says
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(hw, TIMER, EVERY, None) };
     if filemenu::ask(hw, &req) { return true; }
@@ -806,6 +840,8 @@ pub(crate) fn tick(hw: *mut c_void) {
 pub(crate) trait Win {
     /// The folder may have changed: list it again.
     fn reload(&self, hw: *mut c_void);
+    /// Restores foreground focus to this window after the bar's menu closes (Windows may otherwise leave focus on the taskbar).
+    fn focus(&self, _hw: *mut c_void) {}
     /// Rename the selected item (its name opens for editing).
     fn rename(&self, hw: *mut c_void);
     /// Rename `p`, the item the menu was made for (the list may have been rebuilt since: the window finds it again). The file
@@ -827,7 +863,9 @@ impl Win for Desk {
         crate::reload(hw);
     }
 
-    fn rename(&self, _hw: *mut c_void) {
+    fn rename(&self, hw: *mut c_void) {
+        // The bar hid its topmost menu panel and granted foreground rights; reclaim focus before LVM_EDITLABELW or the edit box won't open.
+        winrust_common::fg::force(hw);
         // SAFETY: plain calls on the desktop's own list view.
         unsafe {
             let (list, ..) = crate::selected();
@@ -839,7 +877,10 @@ impl Win for Desk {
         }
     }
 
-    fn rename_path(&self, _hw: *mut c_void, p: &Path) { crate::rename_row(p); }
+    fn rename_path(&self, hw: *mut c_void, p: &Path) {
+        winrust_common::fg::force(hw);
+        crate::rename_row(p);
+    }
 
     fn open(&self, hw: *mut c_void, p: PathBuf) {
         // SAFETY: the same call a double click makes.
@@ -868,13 +909,120 @@ fn own(w: &dyn Win, hw: *mut c_void, s: &Live, id: u32) {
         syn::RUNAS => if let [p] = s.paths.as_slice() { crate::run_as(hw, p) },
         syn::PROPS => open_properties(hw, &s.paths),
         syn::DELETE => {
+            w.focus(hw);
             // the shell's own confirmation and undo, as the Delete key has them
             let _ = crate::undo::recycle(hw, &s.paths);
             w.reload(hw);
         }
-        syn::CUT | syn::COPY => _ = crate::sh::clip_set(hw, &s.paths, id == syn::CUT),
+        syn::CUT | syn::COPY => {
+            w.focus(hw);
+            _ = crate::sh::clip_set(hw, &s.paths, id == syn::CUT);
+        }
         _ => {}
     }
+}
+
+fn run_own_verb(w: &dyn Win, hw: *mut c_void, s: &Live, v: OwnVerb) {
+    if matches!(v, OwnVerb::Delete | OwnVerb::Cut | OwnVerb::Copy | OwnVerb::Share)
+        && s.paths.iter().any(|p| crate::recycle::is_bin(p))
+    {
+        return;
+    }
+    match v {
+        OwnVerb::Props => open_properties(hw, &s.paths),
+        OwnVerb::Cut => {
+            w.focus(hw);
+            _ = crate::sh::clip_set(hw, &s.paths, true);
+        }
+        OwnVerb::Copy => {
+            w.focus(hw);
+            _ = crate::sh::clip_set(hw, &s.paths, false);
+        }
+        OwnVerb::Delete => {
+            w.focus(hw);
+            let _ = crate::undo::recycle(hw, &s.paths);
+            w.reload(hw);
+        }
+        OwnVerb::Share => {
+            w.focus(hw);
+            share_files(hw, &s.paths);
+        }
+    }
+}
+
+fn share_title(paths: &[PathBuf]) -> String {
+    match paths {
+        [one] => one.file_name().map_or_else(|| one.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()),
+        many => format!("{} items", many.len()),
+    }
+}
+
+/// Opens Windows' native Share sheet for `paths` via `IDataTransferManagerInterop` on the UI STA thread.
+/// Works without `explorer.exe` running (hosted by `ShellAppRuntime`) and avoids `IContextMenu("Windows.ModernShare")` failing with `0x80070578`.
+fn share_files(hw: *mut c_void, paths: &[PathBuf]) {
+    use windows::{
+        ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager},
+        Foundation::TypedEventHandler,
+        Storage::{IStorageItem, StorageFile, StorageFolder},
+        Win32::System::Com::COINIT_MULTITHREADED,
+    };
+    use windows_collections::IIterable;
+
+    if hw.is_null() || paths.is_empty() {
+        return;
+    }
+    winrust_common::fg::force(hw);
+    let Ok(interop) = windows::core::factory::<DataTransferManager, IDataTransferManagerInterop>() else { return };
+    // SAFETY: `hw` is the calling UI thread's top-level window.
+    let Ok(dtm) = (unsafe { interop.GetForWindow::<DataTransferManager>(HWND(hw)) }) else { return };
+    // Unregister the previous handler for this window so repeated Share clicks never stack callbacks.
+    SHARE_REG.with_borrow_mut(|slot| {
+        if let Some((prev_dtm, prev_tok)) = slot.take() {
+            let _ = prev_dtm.RemoveDataRequested(prev_tok);
+        }
+    });
+    let paths = paths.to_vec();
+    let handler = TypedEventHandler::<DataTransferManager, DataRequestedEventArgs>::new(move |_, args| {
+        let Some(args) = args.as_ref() else { return Ok(()) };
+        let req = args.Request()?;
+        let data = req.Data()?;
+        let deferral = req.GetDeferral()?;
+        let paths = paths.clone();
+        std::thread::spawn(move || {
+            // Resolve WinRT StorageItems on an MTA thread so `.join()` never stalls the UI STA message loop.
+            // SAFETY: balanced COM initialization for this short-lived worker thread.
+            let co = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let mut items: Vec<Option<IStorageItem>> = Vec::with_capacity(paths.len());
+            for p in &paths {
+                let hpath = HSTRING::from(p.as_os_str());
+                let item = if p.is_dir() {
+                    StorageFolder::GetFolderFromPathAsync(&hpath).and_then(|op| op.join()).and_then(|f| f.cast::<IStorageItem>())
+                } else {
+                    StorageFile::GetFileFromPathAsync(&hpath).and_then(|op| op.join()).and_then(|f| f.cast::<IStorageItem>())
+                };
+                if let Ok(it) = item {
+                    items.push(Some(it));
+                }
+            }
+            if !items.is_empty() {
+                if let Ok(props) = data.Properties() {
+                    let _ = props.SetTitle(&HSTRING::from(share_title(&paths)));
+                }
+                let iterable: IIterable<IStorageItem> = items.into();
+                let _ = data.SetStorageItemsReadOnly(&iterable);
+            }
+            let _ = deferral.Complete();
+            if co.is_ok() {
+                // SAFETY: balances CoInitializeEx above.
+                unsafe { CoUninitialize() };
+            }
+        });
+        Ok(())
+    });
+    let Ok(tok) = dtm.DataRequested(&handler) else { return };
+    SHARE_REG.set(Some((dtm, tok)));
+    // SAFETY: `hw` belongs to this UI thread and now owns foreground rights.
+    unsafe { let _ = interop.ShowShareUIForWindow(HWND(hw)); }
 }
 
 /// Opens Properties on the long-lived UI STA thread (`ShellExecuteExW` for one item, `SHMultiFileProperties` for several),
@@ -918,10 +1066,13 @@ pub(crate) fn act_with(w: &dyn Win, hw: *mut c_void, wp: usize, lp: isize) {
     let Some(s) = SESSION.with_borrow_mut(|c| if c.as_ref().is_some_and(|s| s.id == session) { c.take() } else { None }) else { return };
     match a {
         Act::Item(id) if id >= syn::OPEN => own(w, hw, &s, id),
-        Act::Item(id) if s.props.contains(&id) => open_properties(hw, &s.paths),
         Act::Item(id) => {
-            // the shell's own: run on its worker (which tells the window to reload when it is done); the menu is let go after
-            if let Some(w) = &s.worker { w.send(Cmd::Run(hw as isize, id, session)); }
+            if let Some(&v) = s.own.get(&id) {
+                run_own_verb(w, hw, &s, v);
+            } else if let Some(w) = &s.worker {
+                // the shell's own: run on its worker (which tells the window to reload when it is done); the menu is let go after
+                w.send(Cmd::Run(hw as isize, id, session));
+            }
         }
         Act::Rename => match s.paths.as_slice() { [p] => w.rename_path(hw, p), _ => w.rename(hw) },
         Act::Zip => {
@@ -1044,7 +1195,7 @@ mod tests {
             Some((Box::new(Quiet) as Box<dyn Backend>, vec![ShellItem::new(7, "open", "Open")]))
         });
         assert!(matches!(await_built(&w, Duration::from_millis(50)), Built::Slow));
-        let mut live = Live { since: Instant::now(), id: 1, dir: PathBuf::new(), paths: vec![], worker: Some(w), late: Late::Waiting, props: HashSet::new() };
+        let mut live = Live { since: Instant::now(), id: 1, dir: PathBuf::new(), paths: vec![], worker: Some(w), late: Late::Waiting, own: HashMap::new() };
         assert_eq!(live.fill(MORE_SUB), None, "not there yet: the bar spins");
         let end = Instant::now() + Duration::from_secs(5);
         let mut news = Vec::new();
@@ -1067,19 +1218,51 @@ mod tests {
     }
 
     #[test]
-    fn properties_ids_are_tracked_from_initial_and_late_menus() {
-        let mut props = HashSet::new();
-        let initial = vec![ShellItem::new(1, "open", "Open"), ShellItem::new(20, "Properties", "Properties")];
-        collect_props(&initial, &mut props);
-        assert!(props.contains(&20) && !props.contains(&1));
-        let w = spawn(|| Some((Box::new(Quiet) as Box<dyn Backend>, vec![ShellItem::new(42, "properties", "Properties")])));
-        let mut live = Live { since: Instant::now(), id: 1, dir: PathBuf::new(), paths: vec![], worker: Some(w), late: Late::Waiting, props };
+    fn intercepted_verbs_are_tracked_from_initial_and_late_menus() {
+        let mut own = HashMap::new();
+        let initial = vec![
+            ShellItem::new(1, "open", "Open"),
+            ShellItem::new(18, "delete", "Delete"),
+            ShellItem::new(20, "Properties", "Properties"),
+            ShellItem::new(25, "cut", "Cut"),
+            ShellItem::new(26, "COPY", "Copy"),
+            ShellItem::new(77, "Windows.ModernShare", "Share"),
+            ShellItem::new(0, "cut", "Ignored zero id"),
+        ];
+        collect_own(&initial, &mut own);
+        assert_eq!(own.get(&1), None);
+        assert_eq!(own.get(&0), None);
+        assert_eq!(own.get(&18), Some(&OwnVerb::Delete));
+        assert_eq!(own.get(&20), Some(&OwnVerb::Props));
+        assert_eq!(own.get(&25), Some(&OwnVerb::Cut));
+        assert_eq!(own.get(&26), Some(&OwnVerb::Copy));
+        assert_eq!(own.get(&77), Some(&OwnVerb::Share));
+
+        let w = spawn(|| {
+            Some((
+                Box::new(Quiet) as Box<dyn Backend>,
+                vec![
+                    ShellItem::new(42, "properties", "Properties"),
+                    ShellItem::new(43, "cut", "Cut"),
+                    ShellItem::new(44, "copy", "Copy"),
+                    ShellItem::new(45, "delete", "Delete"),
+                    ShellItem::new(46, "windows.modernshare", "Share"),
+                ],
+            ))
+        });
+        let mut live = Live { since: Instant::now(), id: 1, dir: PathBuf::new(), paths: vec![], worker: Some(w), late: Late::Waiting, own };
         let end = Instant::now() + Duration::from_secs(5);
-        while !live.props.contains(&42) && Instant::now() < end {
+        while !live.own.contains_key(&46) && Instant::now() < end {
             wait(&live.worker.as_ref().unwrap().rep_sig, 50);
             let _ = live.drain();
         }
-        assert!(live.props.contains(&42));
+        assert_eq!(live.own.get(&42), Some(&OwnVerb::Props));
+        assert_eq!(live.own.get(&43), Some(&OwnVerb::Cut));
+        assert_eq!(live.own.get(&44), Some(&OwnVerb::Copy));
+        assert_eq!(live.own.get(&45), Some(&OwnVerb::Delete));
+        assert_eq!(live.own.get(&46), Some(&OwnVerb::Share));
+        assert_eq!(share_title(&[PathBuf::from(r"C:\folder\archive.zip")]), "archive.zip");
+        assert_eq!(share_title(&[PathBuf::from("a.txt"), PathBuf::from("b.txt")]), "2 items");
     }
 
     #[test]

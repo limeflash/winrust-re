@@ -146,9 +146,23 @@ impl crate::shellmenu::Win for WinHost {
         unsafe { PostMessageW(h, MSG_RELOAD, 0, 0) };
     }
 
+    fn focus(&self, h: *mut c_void) {
+        raise(h as isize);
+    }
+
     fn rename(&self, h: *mut c_void) {
+        raise(h as isize);
         // SAFETY: a message to the window.
         unsafe { PostMessageW(h, MSG_RENAME, 0, 0) };
+    }
+
+    fn rename_path(&self, h: *mut c_void, p: &std::path::Path) {
+        raise(h as isize);
+        let raw = boxed(p.to_path_buf());
+        // SAFETY: `App::message` reclaims the box on delivery; reclaim here if posting fails.
+        if unsafe { PostMessageW(h, MSG_RENAME, 0, raw) } == 0 {
+            drop(unsafe { Box::from_raw(raw as *mut PathBuf) });
+        }
     }
 
     fn open(&self, h: *mut c_void, p: PathBuf) {

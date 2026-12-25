@@ -833,7 +833,19 @@ impl App for Fm {
             MSG_BACK => self.back(cx),
             MSG_FORWARD => self.forward(cx),
             MSG_RENAME => {
-                if let Some(i) = self.current() {
+                let target = if lp != 0 {
+                    // SAFETY: `lp` is the `Box<PathBuf>` posted by `WinHost::rename_path`, taken back exactly once.
+                    let p = unsafe { *Box::from_raw(lp as *mut PathBuf) };
+                    p.file_name()
+                        .and_then(|n| {
+                            let name = n.to_string_lossy();
+                            self.rows.iter().position(|r| r.name.eq_ignore_ascii_case(&name))
+                        })
+                        .or_else(|| self.current())
+                } else {
+                    self.current()
+                };
+                if let Some(i) = target {
                     self.rename_begin(i, cx);
                 }
             }

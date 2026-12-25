@@ -865,6 +865,13 @@ impl FileMenu {
             (st.more, st.sub, st.foc)
         };
         if mods != (false, false, false) {
+            if mods == (true, false, false) && matches!(vk, 0x43 | 0x58) {
+                let icon = if vk == 0x58 { crate::filemenu::CUT } else { crate::filemenu::COPY };
+                if let Some(q) = self.menu.quick.iter().find(|q| q.d == icon) {
+                    self.run(&q.act.clone(), false, cx, now);
+                    return true;
+                }
+            }
             let hit = self.rows(more).iter().find(|r| r.is_item() && !r.off && chord(&r.keys) == Some((mods, vk))).map(|r| (r.act.clone(), r.off));
             if let Some((act, off)) = hit {
                 self.run(&act, off, cx, now);
