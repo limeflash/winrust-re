@@ -270,7 +270,15 @@ impl StartPanel {
         let dragging = self.drag.as_ref().filter(|d| d.live).map(|d| d.over);
         let shown = if self.picking.is_some() { None } else { Some(self.tab.map_or(0, |t| t + 1)) };
         let add = self.add_rect();
-        let chips: Vec<Rect> = (0..self.chips.len()).filter_map(|i| self.chip(i)).collect();
+        let held = self.chip_held();
+        let slide = if held.is_some() { 180 } else { 0 }; // let go, the chips are in their new order: nothing is left to slide
+        let mut chips: Vec<(usize, Rect)> = Vec::with_capacity(self.chips.len());
+        for (i, dx) in self.chip_shifts().into_iter().enumerate() {
+            let mine = held.filter(|h| h.0 == i);
+            let dx = f.tween(TAB + i as i32, 6, if mine.is_some() { 0.0 } else { dx }, if mine.is_some() { 0 } else { slide }, EASE);
+            chips.extend(mine.or_else(|| Some((i, self.chip(i)?.shift(dx, 0.0)))));
+        }
+        chips.sort_by_key(|c| held.is_some_and(|h| h.0 == c.0)); // the one in the hand over the others
         let pulse = self.pulse.and_then(|(t, t0)| t0.map(|t0| (t, f.now.saturating_sub(t0) as f32 / 600.0))).filter(|p| p.1 < 1.0);
         // the compact card's chips lie flat on it: no ring, a radius of 10, and the one shown only lighter; a long row fades out
         // where there is more of it
@@ -281,7 +289,7 @@ impl StartPanel {
         let fade = |more: f32| if flat { more.clamp(0.0, 56.0) } else { 0.0 };
         let (left, right) = (fade(self.tabs_scroll), fade(self.tabs_over() - self.tabs_scroll));
         c.faded_sides(Rect::new(row.x, row.y - 6.0, row.w, row.h + 12.0), left, right, |c| {
-            for (i, &r) in chips.iter().enumerate() {
+            for &(i, r) in &chips {
                 if let Edit::Rename { tab, name } = &self.edit
                     && tab + 1 == i
                 {

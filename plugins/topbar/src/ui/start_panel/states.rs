@@ -66,6 +66,14 @@ impl StartPanel {
                     self.open_folder(slot, false);
                 }
             }
+            // a tab carried to the front of the row, before "All apps"
+            "drag-chip" => {
+                if let Some(t) = tab(&self, "Developer") {
+                    self.show_tab(Some(t));
+                    let (own, all) = (self.chip(t + 1).unwrap_or_default(), self.chip(0).unwrap_or_default());
+                    self.chip_drag = Some(ChipDrag { chip: t + 1, from: Some((own.cx(), own.cy())), at: (all.x + own.w / 2.0 + 14.0, own.cy()), grab: own.w / 2.0, live: true, to: 0 });
+                }
+            }
             // the first app of a folder carried over its third place
             "fodrag" => {
                 if let Some((slot, app)) = self.cells.iter().find_map(|c| if let Cell::Folder { slot, apps, .. } = c { (apps.len() > 4).then(|| (*slot, apps[0].clone())) } else { None }) {

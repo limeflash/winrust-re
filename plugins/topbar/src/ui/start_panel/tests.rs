@@ -443,6 +443,68 @@ fn an_empty_tab_offers_to_choose_its_apps() {
     assert!(p.escape() && p.picking.is_none() && p.tab == Some(games), "Esc leaves the picker for the tab");
 }
 
+/// The names in the row as they stand, "*" for "All apps", read from where the chips are.
+fn row(p: &StartPanel) -> Vec<String> {
+    let mut v: Vec<(f32, String)> = (0..p.chips.len()).map(|i| (p.chip(i).unwrap().x, i.checked_sub(1).map_or("*".to_string(), |t| p.tabs.tabs[t].name.clone()))).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v.into_iter().map(|c| c.1).collect()
+}
+
+/// Presses chip `i` and carries it until its left end is at `x`.
+fn carry_chip(p: &mut StartPanel, i: usize, x: f32) {
+    let r = p.chip(i).unwrap();
+    press(p, middle(r));
+    p.drag(TAB + i as i32, x + r.w / 2.0, r.cy() + 3.0);
+}
+
+#[test]
+fn a_tab_dragged_before_all_apps_is_the_one_start_opens_on() {
+    for mut p in [panel(), compact()] {
+        let n = p.tabs.tabs.len();
+        let was = row(&p);
+        assert_eq!((was[0].as_str(), p.tab), ("*", None), "as it has always been");
+        // a press alone shows the tab and moves nothing, however little the hand shakes
+        let third = p.chip(3).unwrap();
+        press(&mut p, middle(third));
+        p.drag(TAB + 3, third.cx() + 4.0, third.cy());
+        p.released(TAB + 3, &mut Cx::default());
+        assert_eq!((row(&p), p.tab), (was.clone(), Some(2)));
+        p.last_tab_click = None;
+        // to the front: the others make room, and nothing is written down before it is let go
+        let front = p.chip(0).unwrap().x;
+        carry_chip(&mut p, 3, front);
+        let (gap, shifts) = (if p.is_compact() { 4.0 } else { 6.0 }, p.chip_shifts());
+        assert_eq!((shifts[0], shifts[1], shifts[2], shifts[4]), (third.w + gap, third.w + gap, third.w + gap, 0.0));
+        assert_eq!(row(&p), was);
+        p.released(TAB + 3, &mut Cx::default());
+        assert_eq!(row(&p)[..4], [&was[3], &was[0], &was[1], &was[2]].map(Clone::clone));
+        assert_eq!((p.tab, p.tabs.before), (Some(0), 1), "it is still the one shown");
+        // the next opening
+        let text = p.tabs.text();
+        let mut data = demo::data("default", 1);
+        data.tabs = Tabs::parse(&text);
+        let next = StartPanel::with_data(data, Side::Bottom, 56.0);
+        assert_eq!(next.tab, Some(0));
+        // Esc on the way leaves the row alone; past the last chip it is the last one
+        let now = row(&p);
+        carry_chip(&mut p, 1, 5000.0);
+        assert!(p.escape() && p.chip_drag.is_none());
+        p.released(TAB + 1, &mut Cx::default());
+        assert_eq!(row(&p), now);
+        p.last_tab_click = None;
+        let end = p.add_rect().x;
+        carry_chip(&mut p, 1, end);
+        p.released(TAB + 1, &mut Cx::default());
+        assert_eq!((row(&p)[0].as_str(), row(&p)[n].clone(), p.tabs.before), ("*", was[3].clone(), 0));
+        assert_eq!(p.tab, Some(n - 1));
+        // its menu steps over "All apps" as well
+        let first = middle(p.chip(1).unwrap());
+        right_click(&mut p, first);
+        choose(&mut p, G_LEFT);
+        assert_eq!((row(&p)[1].as_str(), p.tabs.before), ("*", 1));
+    }
+}
+
 #[test]
 fn a_tabs_menu_renames_moves_and_deletes_it_and_undo_brings_it_back() {
     let mut p = panel();
@@ -731,7 +793,7 @@ fn a_popup_of_the_launcher_covers_the_screen_and_draws_every_state() {
     let anchor = Anchor { side: Side::Bottom, button: (552, 852, 594, 894), bar: (0, 844, 1440, 900), screen: (1440, 900), origin: (0, 0) };
     assert_eq!(StartPanel::bar_room(&anchor, 1.0), 56.0);
     let mut grab = |_x, _y, w: i32, h: i32| Some(vec![0xff10_1010u32; (w * h) as usize]);
-    for state in ["default", "tab", "picker", "newtab", "rename", "drag-tab", "drag-app", "welcome", "empty", "folder", "fodrag", "folder-new", "menu-app", "menu-folder", "menu-tab", "recent", "recent-img", "norecent", "kb", "many", "notabs", "toast"] {
+    for state in ["default", "tab", "picker", "newtab", "rename", "drag-tab", "drag-chip", "drag-app", "welcome", "empty", "folder", "fodrag", "folder-new", "menu-app", "menu-folder", "menu-tab", "recent", "recent-img", "norecent", "kb", "many", "notabs", "toast"] {
         let panel = StartPanel::with_data(demo::data(state, 3), Side::Bottom, 56.0).in_state(state);
         let mut p = Popup::new(&mut g, Box::new(panel), anchor, 0, &mut grab);
         assert_eq!(p.rect(), (0, 0, 1440, 900), "{state}");
@@ -1472,7 +1534,7 @@ fn a_popup_of_the_card_draws_every_state_dims_nothing_and_leaves_the_rest_of_the
         // a second monitor to the right of a 1440 wide one
         let anchor = Anchor { side: Side::Bottom, button: (px(552.0), px(852.0), px(594.0), px(894.0)), bar: (0, px(844.0), px(1440.0), px(900.0)), screen: (px(1440.0), px(900.0)), origin: (1440, 0) };
         let mut grab = |_x, _y, w: i32, h: i32| Some(vec![0xff10_1010u32; (w * h) as usize]);
-        for state in ["default", "page2", "work", "many", "picker", "addtab", "rename", "empty", "fo2", "fo9", "fo16", "foren", "fodrag", "drag-tab", "drag-plus", "drag-app", "menu-edge", "menu-edge-folders", "menu-left", "power", "ask", "first", "recent", "norec", "kb", "toast"] {
+        for state in ["default", "page2", "work", "many", "picker", "addtab", "rename", "empty", "fo2", "fo9", "fo16", "foren", "fodrag", "drag-tab", "drag-chip", "drag-plus", "drag-app", "menu-edge", "menu-edge-folders", "menu-left", "power", "ask", "first", "recent", "norec", "kb", "toast"] {
             let panel = StartPanel::with_data(demo::board(match state { "foren" => "fo4", "fodrag" => "fo9", s => s }, 1), Side::Bottom, 56.0).compact_on(true, false, None).on_screen((1440.0, 900.0)).in_state(state);
             let mut p = Popup::new(&mut g, Box::new(panel), anchor, 0, &mut grab);
             let shown = p.frame(&mut g, 0);

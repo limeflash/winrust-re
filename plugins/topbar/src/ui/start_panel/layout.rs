@@ -218,15 +218,16 @@ impl StartPanel {
     pub(super) fn lay_chips(&mut self) {
         let (pad, gap, h) = if self.is_compact() { (26.0, 4.0, 32.0) } else { (32.0, 6.0, CHIP_H) };
         let mut x = 0.0;
-        let mut chips = Vec::with_capacity(self.tabs.tabs.len() + 1);
-        let names = std::iter::once(Self::all_label().to_string()).chain(self.tabs.tabs.iter().map(|t| t.name.clone()));
-        for (i, name) in names.enumerate() {
+        let mut chips = vec![Rect::default(); self.tabs.tabs.len() + 1];
+        for tab in self.tabs.row() {
+            // (kept by their ids: "All apps" is 0 wherever it stands)
+            let (i, name) = tab.map_or_else(|| (0, Self::all_label().to_string()), |t| (t + 1, self.tabs.tabs[t].name.clone()));
             // an `input` of the compact card is never narrower than its nine letters
             let w = match &self.edit {
                 Edit::Rename { tab, name } if tab + 1 == i => self.text_w(Self::edit_shown(name)).max(if self.is_compact() { 60.0 } else { 42.0 }) + pad,
                 _ => self.text_w(&name) + pad,
             };
-            chips.push(Rect::new(x, 4.0, w.round(), h));
+            chips[i] = Rect::new(x, 4.0, w.round(), h);
             x += w.round() + gap;
         }
         let w = match (&self.edit, self.add_label()) {
@@ -268,6 +269,84 @@ impl StartPanel {
     pub(super) fn add_rect(&self) -> Rect {
         let (x, y) = self.chips_origin();
         self.add_chip.shift(x, y)
+    }
+
+    // a chip in the pointer's hand
+
+    /// The place of chip `i` in the row (0 = "All apps" among the ids, not in the row).
+    pub(super) fn chip_place(&self, i: usize) -> usize {
+        self.tabs.row().iter().position(|t| t.map_or(0, |t| t + 1) == i).unwrap_or(0)
+    }
+
+    /// The box of the chip in the hand: it follows the pointer along the row and does not leave it.
+    pub(super) fn chip_held(&self) -> Option<(usize, Rect)> {
+        let d = self.chip_drag.as_ref().filter(|d| d.live)?;
+        let (r, row) = (self.chip(d.chip)?, self.lay.tabs_row());
+        Some((d.chip, Rect::new((d.at.0 - d.grab).min(row.x + row.w - r.w).max(row.x), r.y, r.w, r.h)))
+    }
+
+    /// The pointer moves with the button down on a chip: past six pixels the chip goes with it.
+    pub(super) fn drag_chip(&mut self, x: f32, y: f32) {
+        let left = self.chip_drag.as_ref().and_then(|d| self.chip(d.chip)).map_or(x, |r| r.x);
+        let Some(d) = &mut self.chip_drag else { return };
+        if d.from.is_none() {
+            (d.from, d.grab) = (Some((x, y)), x - left);
+        }
+        let from = d.from.unwrap_or((x, y));
+        d.at = (x, y);
+        d.live |= (x - from.0).hypot(y - from.1) > 6.0;
+        self.chip_over();
+    }
+
+    /// The chip in the hand, or the row under it, has moved: its place is after the chips whose middles it has passed.
+    pub(super) fn chip_over(&mut self) {
+        let Some((held, r)) = self.chip_held() else { return };
+        let to = (0..self.chips.len()).filter(|&i| i != held && self.chip(i).is_some_and(|o| self.chip_passed(held, r, i, o))).count();
+        if let Some(d) = &mut self.chip_drag {
+            d.to = to;
+        }
+    }
+
+    /// Chip `i` at `o` stands before the held one at `r`: the held one's leading end has come over its middle.
+    fn chip_passed(&self, held: usize, r: Rect, i: usize, o: Rect) -> bool {
+        if self.chip_place(i) < self.chip_place(held) { r.x >= o.cx() } else { r.x + r.w > o.cx() }
+    }
+
+    /// How far each chip stands from its own place while one is in the hand: the others make room for it.
+    pub(super) fn chip_shifts(&self) -> Vec<f32> {
+        let mut out = vec![0.0; self.chips.len()];
+        let Some(d) = self.chip_drag.as_ref().filter(|d| d.live) else { return out };
+        let mut row: Vec<usize> = self.tabs.row().into_iter().map(|t| t.map_or(0, |t| t + 1)).collect();
+        let gap = if self.is_compact() { 4.0 } else { 6.0 };
+        row.retain(|&i| i != d.chip);
+        row.insert(d.to.min(row.len()), d.chip);
+        let mut x = 0.0;
+        for i in row {
+            out[i] = x - self.chips[i].x;
+            x += self.chips[i].w + gap;
+        }
+        out
+    }
+
+    /// A chip held at an end of a row that is longer than its room: the row scrolls under it until its end.
+    pub(super) fn hold_row(&mut self, now: u64) {
+        const EDGE: f32 = 28.0;
+        let row = self.lay.tabs_row();
+        let way = match self.chip_drag.as_ref().filter(|d| d.live).map(|d| d.at.0) {
+            Some(x) if x < row.x + EDGE => -1.0,
+            Some(x) if x > row.x + row.w - EDGE => 1.0,
+            _ => 0.0,
+        };
+        let end = if way < 0.0 { 0.0 } else { self.tabs_over() };
+        if way == 0.0 || (self.tabs_scroll - end).abs() < 0.5 {
+            self.row_t0 = None;
+            return;
+        }
+        let ms = now.saturating_sub(*self.row_t0.get_or_insert(now)).min(50) as f32;
+        self.row_t0 = Some(now);
+        self.tabs_scroll = (self.tabs_scroll + way * 0.4 * ms).clamp(0.0, self.tabs_over());
+        self.chip_over();
+        self.busy_until = self.busy_until.max(now + 50);
     }
 
     /// The chip under a point: `Some(None)` is "+" (or the field in its place), `Some(Some(i))` chip `i` (0 = "All apps").

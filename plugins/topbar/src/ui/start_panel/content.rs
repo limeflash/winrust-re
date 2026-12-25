@@ -176,6 +176,7 @@ impl Content for StartPanel {
         }
         self.fresh = false;
         self.hold_edge(f.now);
+        self.hold_row(f.now);
         let accent = Rgba::colorref(pal().accent);
         if let Some(k) = self.lay.card {
             // the panel's own pose brings the card in and takes it away: nothing here zooms
@@ -376,6 +377,8 @@ impl Content for StartPanel {
                             if self.tab != i.checked_sub(1) {
                                 self.show_tab(i.checked_sub(1));
                             }
+                            // held and moved, it goes to another place in the row
+                            self.chip_drag = Some(ChipDrag { chip: i, from: None, at, grab: 0.0, live: false, to: 0 });
                         }
                     }
                     Button::Middle => {}
@@ -399,6 +402,9 @@ impl Content for StartPanel {
     /// The pointer moves with the button down on an app: past six pixels it is a drag, and the app follows the pointer over
     /// the chips and the other apps (in an open folder: over its places).
     fn drag(&mut self, _id: i32, x: f32, y: f32) {
+        if self.chip_drag.is_some() {
+            return self.drag_chip(x, y);
+        }
         if let Some(d) = &mut self.kid {
             let from = *d.from.get_or_insert((x, y));
             d.at = (x, y);
@@ -420,6 +426,13 @@ impl Content for StartPanel {
     }
 
     fn released(&mut self, _id: i32, cx: &mut Cx) {
+        if let Some(d) = self.chip_drag.take() {
+            if d.live {
+                self.last_tab_click = None;
+                self.move_chip(self.chip_place(d.chip), d.to);
+            }
+            return;
+        }
         if let Some(d) = self.kid.take() {
             return match d.over {
                 _ if self.folder.is_none() => {}
@@ -600,8 +613,8 @@ impl Content for StartPanel {
     /// Esc steps back once: out of a name's field, the menu, the folder, the list of recent files, the picker, the search;
     /// with nothing of those left, it closes the launcher.
     fn escape(&mut self) -> bool {
-        if self.kid.take().is_some_and(|d| d.live) {
-            return true; // the app in the hand goes back to its place
+        if self.chip_drag.take().is_some_and(|d| d.live) || self.kid.take().is_some_and(|d| d.live) {
+            return true; // what is in the hand goes back to its place
         }
         if !matches!(self.edit, Edit::None) {
             (self.edit, self.all) = (Edit::None, false);
@@ -653,6 +666,7 @@ impl Content for StartPanel {
         } else if self.lay.tabs_row().contains(x, y) && self.picking.is_none() {
             // a row of more chips than fit scrolls sideways
             self.tabs_scroll = (self.tabs_scroll + if up { -120.0 } else { 120.0 }).clamp(0.0, self.tabs_over());
+            self.chip_over();
         } else if self.lay.grid().contains(x, y) && self.wheel_gate.turn(super::anim::now_ms(), up) {
             self.page = if up { self.page.saturating_sub(1) } else { (self.page + 1).min(self.pages() - 1) };
         }

@@ -10,11 +10,13 @@
 //!
 //! ```text
 //! seen
+//! first   1
 //! all     folder:Utilities|C:\..\Calculator.lnk|C:\..\Clock.lnk
 //! tab     Work    C:\..\Outlook.lnk       folder:Documents|C:\..\Word.lnk|C:\..\Excel.lnk
 //! ```
 //!
-//! `seen`: the "Make it yours" card was dismissed. `all`: the folders of "All apps" (its loose apps are the machine's list).
+//! `seen`: the "Make it yours" card was dismissed. `first`: how many tabs stand before "All apps" in the row (no line: none); the
+//! row's first one is shown when Start opens. `all`: the folders of "All apps" (its loose apps are the machine's list).
 //! `tab`: a tab's name and what it holds, in order. `loose`: the apps the user took out of a folder of Windows' own Start menu
 //! (those folders themselves are read from Windows each time and never written here). A line that starts with anything else is
 //! skipped, so a later version can add its own.
@@ -64,6 +66,8 @@ pub struct Tabs {
     /// The folders of "All apps", in the order they were made. Only folders: an app outside them is wherever the app list has it.
     pub all: Vec<Item>,
     pub tabs: Vec<Tab>,
+    /// How many of the tabs stand before "All apps" in the row (see [`Tabs::row`]).
+    pub before: usize,
     /// The onboarding card was dismissed with "Got it".
     pub seen: bool,
     /// Apps that stand loose in "All apps" whatever folder of Windows' own Start menu they are in: the user took them out of it.
@@ -140,6 +144,7 @@ impl Tabs {
             let mut fields = line.split('\t');
             match fields.next() {
                 Some("seen") => t.seen = true,
+                Some("first") => t.before = fields.next().and_then(|n| n.trim().parse().ok()).unwrap_or(0),
                 Some("loose") => t.loose.extend(fields.filter(|a| !a.is_empty()).map(str::to_string)),
                 Some("all") => t.all.extend(fields.filter_map(item).filter(|i| matches!(i, Item::Folder(_)))),
                 Some("tab") => {
@@ -151,6 +156,7 @@ impl Tabs {
                 _ => {}
             }
         }
+        t.before = t.before.min(t.tabs.len());
         t
     }
 
@@ -164,6 +170,9 @@ impl Tabs {
         let mut out = String::new();
         if self.seen {
             out.push_str("seen\n");
+        }
+        if self.before > 0 {
+            out.push_str(&format!("first\t{}\n", self.before));
         }
         if !self.all.is_empty() {
             out.push_str("all");
@@ -220,12 +229,30 @@ impl Tabs {
         true
     }
 
-    /// Moves a tab one place left (`dir < 0`) or right; its new number, or `None` at the end of the row.
-    pub fn move_tab(&mut self, i: usize, dir: isize) -> Option<usize> {
-        let j = i.checked_add_signed(dir.signum()).filter(|&j| j < self.tabs.len() && i < self.tabs.len())?;
-        self.tabs.swap(i, j);
+    /// The row as it stands: the tabs by their numbers, and `None` for "All apps" among them.
+    #[must_use]
+    pub fn row(&self) -> Vec<Option<usize>> {
+        let mut row: Vec<Option<usize>> = (0..self.tabs.len()).map(Some).collect();
+        row.insert(self.before.min(row.len()), None);
+        row
+    }
+
+    /// What stands in place `from` of the row ("All apps" too) goes to place `to`, and the ones between move up. The new number of
+    /// every tab by its old one; `None` when nothing moved.
+    pub fn move_in_row(&mut self, from: usize, to: usize) -> Option<Vec<usize>> {
+        let mut row = self.row();
+        if from == to || from >= row.len() || to >= row.len() {
+            return None;
+        }
+        let it = row.remove(from);
+        row.insert(to, it);
+        self.before = row.iter().position(Option::is_none)?;
+        let order: Vec<usize> = row.into_iter().flatten().collect();
+        let mut new = vec![0; order.len()];
+        order.iter().enumerate().for_each(|(now, &old)| new[old] = now);
+        self.tabs = order.iter().map(|&old| self.tabs[old].clone()).collect();
         self.changed();
-        Some(j)
+        Some(new)
     }
 
     /// Deletes a tab and hands it back, for the toast's Undo.
@@ -234,13 +261,16 @@ impl Tabs {
             return None;
         }
         let gone = self.tabs.remove(i);
+        self.before -= usize::from(i < self.before);
         self.changed();
         Some(gone)
     }
 
-    /// Undo of [`Tabs::delete_tab`]: the tab back where it was (at the end when the row has got shorter since).
-    pub fn restore_tab(&mut self, i: usize, tab: Tab) -> usize {
-        let at = i.min(self.tabs.len());
+    /// Undo of [`Tabs::delete_tab`]: the tab back in place `at` of the row (at the end when the row has got shorter since). Its number.
+    pub fn restore_tab(&mut self, at: usize, tab: Tab) -> usize {
+        let first = at <= self.before; // it stands before "All apps"
+        let at = if first { at } else { (at - 1).min(self.tabs.len()) };
+        self.before += usize::from(first);
         self.tabs.insert(at, tab);
         self.changed();
         at
@@ -577,15 +607,41 @@ mod tests {
         assert_eq!(t.tabs[2].name.chars().count(), NAME_MAX);
         assert!(t.rename_tab(2, "Study\tnow") && t.tabs[2].name == "Study now", "what divides the file's fields is not kept in a name");
         assert!(!t.rename_tab(2, "") && t.tabs[2].name == "Study now");
-        assert_eq!(t.move_tab(2, -1), Some(1));
+        assert_eq!(t.row(), [None, Some(0), Some(1), Some(2)]);
+        assert_eq!(t.move_in_row(3, 2), Some(vec![0, 2, 1]));
         assert_eq!(t.tabs.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Work", "Study now", "Games"]);
-        assert_eq!(t.move_tab(0, -1), None, "the first tab has nowhere to go on the left");
-        assert_eq!(t.move_tab(2, 1), None);
+        assert!(t.move_in_row(3, 4).is_none() && t.move_in_row(1, 1).is_none());
         let gone = t.delete_tab(0).unwrap();
         assert_eq!((gone.name.as_str(), t.tabs.len()), ("Work", 2));
-        assert_eq!(t.restore_tab(0, gone), 0, "Undo puts it back where it was");
+        assert_eq!((t.restore_tab(1, gone), t.before), (0, 0), "Undo puts it back where it was");
         assert_eq!(t.tabs[0].items.len(), 3);
         assert!(t.delete_tab(9).is_none());
+    }
+
+    #[test]
+    fn a_tab_may_stand_before_all_apps_and_stays_there() {
+        let mut t = sample();
+        t.add_tab("Third");
+        let names = |t: &Tabs| t.row().into_iter().map(|i| i.map_or("*", |i| t.tabs[i].name.as_str()).to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&t), ["*", "Work", "Games", "Third"]);
+        assert!(!t.text().contains("first"), "a row nobody touched is written as it always was");
+        assert_eq!(t.move_in_row(3, 0), Some(vec![1, 2, 0]));
+        assert_eq!(names(&t), ["Third", "*", "Work", "Games"]);
+        assert_eq!(names(&Tabs::parse(&t.text())), names(&t), "and after a restart");
+        // "All apps" itself moves as well
+        assert_eq!(t.move_in_row(1, 2), Some(vec![0, 1, 2]));
+        assert_eq!(names(&t), ["Third", "Work", "*", "Games"]);
+        // deleted and brought back, on either side of it
+        for (at, i) in [(1, 1), (3, 2)] {
+            let was = names(&t);
+            let gone = t.delete_tab(i).unwrap();
+            assert_eq!(names(&t).len(), 3);
+            assert_eq!(t.restore_tab(at, gone), i);
+            assert_eq!(names(&t), was);
+        }
+        // a file that says more than there are tabs
+        assert_eq!(names(&Tabs::parse("first\t9\ntab\tA\n")), ["A", "*"]);
+        assert_eq!(names(&Tabs::parse("first\tx\ntab\tA\n")), ["*", "A"]);
     }
 
     #[test]

@@ -229,6 +229,19 @@ struct Drag {
     over: Option<Drop>,
 }
 
+/// A chip of the row of tabs in the pointer's hand.
+struct ChipDrag {
+    /// 0 = "All apps", 1.. = the user's tabs, as in the ids.
+    chip: usize,
+    from: Option<(f32, f32)>,
+    at: (f32, f32),
+    /// How far from the chip's left end it is held.
+    grab: f32,
+    live: bool,
+    /// The place in the row it would take.
+    to: usize,
+}
+
 /// A choice of the launcher's own menu.
 #[derive(Clone)]
 enum Act {
@@ -316,6 +329,7 @@ struct Menu {
 struct Toast {
     text: String,
     /// "Undo" puts this tab back at this place.
+    /// The deleted tab and the place in the row it had.
     undo: Option<(usize, tabs::Tab)>,
     /// When it appeared: stamped by the first frame that draws it.
     t0: Option<u64>,
@@ -405,6 +419,9 @@ pub struct StartPanel {
     drag: Option<Drag>,
     /// An app of the open folder in the pointer's hand: `cell` is its place in the folder, `over` the place it would take.
     kid: Option<Drag>,
+    chip_drag: Option<ChipDrag>,
+    /// The last frame that scrolled the row of chips under a chip held at its end.
+    row_t0: Option<u64>,
     /// Since when the dragged app is held over a page edge.
     edge_t0: Option<u64>,
     toast: Option<Toast>,
@@ -653,6 +670,8 @@ impl StartPanel {
             reread_at: 0,
             drag: None,
             kid: None,
+            chip_drag: None,
+            row_t0: None,
             edge_t0: None,
             toast: None,
             pulse: None,
@@ -693,6 +712,8 @@ impl StartPanel {
             fresh: true,
             busy_until: 0,
         };
+        // Start opens on what stands first in the row
+        p.tab = p.tabs.row()[0];
         p.relay();
         p.update();
         p.claude = p.fixed && p.base.iter().any(|a| a.name == "Claude"); // the made-up machine has it among its apps

@@ -312,10 +312,12 @@ impl StartPanel {
                     item(G_PEN, rename, Act::RenameTab(*t)),
                     item(G_GRID, t!("Выбрать приложения", "Choose apps", ja: "アプリを選択", pt: "Escolher apps", zh: "选择应用"), Act::ChooseApps(*t)),
                 ];
-                if *t > 0 {
+                // (its place in the row: "All apps" may stand on either side of it)
+                let place = self.chip_place(t + 1);
+                if place > 0 {
                     v.push(item(G_LEFT, t!("Сдвинуть влево", "Move left", ja: "左へ移動", pt: "Mover para a esquerda", zh: "左移"), Act::MoveTab(*t, -1)));
                 }
-                if t + 1 < self.tabs.tabs.len() {
+                if place < self.tabs.tabs.len() {
                     v.push(item(G_RIGHT, t!("Сдвинуть вправо", "Move right", ja: "右へ移動", pt: "Mover para a direita", zh: "右移"), Act::MoveTab(*t, 1)));
                 }
                 v.push(MenuRow::Rule);
@@ -431,10 +433,9 @@ impl StartPanel {
                 self.show_tab(Some(t));
             }
             Act::MoveTab(t, dir) => {
-                if let Some(to) = self.tabs.move_tab(t, dir) {
-                    // the tab that is shown stays the one that is shown
-                    self.tab = self.tab.map(|cur| if cur == t { to } else if cur == to { t } else { cur });
-                    self.lay_chips();
+                let place = self.chip_place(t + 1);
+                if let Some(to) = place.checked_add_signed(dir) {
+                    self.move_chip(place, to);
                 }
             }
             Act::DeleteTab(t) => self.delete_tab(t),
@@ -463,10 +464,20 @@ impl StartPanel {
         self.lay_chips();
     }
 
+    /// What stands in place `from` of the row goes to place `to`; the tab that is shown stays the one that is shown.
+    pub(super) fn move_chip(&mut self, from: usize, to: usize) {
+        if let Some(new) = self.tabs.move_in_row(from, to) {
+            self.tab = self.tab.and_then(|t| new.get(t).copied());
+            self.pulse = None;
+            self.lay_chips();
+        }
+    }
+
     pub(super) fn delete_tab(&mut self, t: usize) {
+        let place = self.chip_place(t + 1);
         let Some(gone) = self.tabs.delete_tab(t) else { return };
         let text = tf!("Вкладка «{}» удалена", "Tab “{}” deleted", ja: "タブ「{}」を削除しました", pt: "Aba “{}” excluída", zh: "已删除标签页“{}”", gone.name);
-        self.say(text, Some((t, gone)));
+        self.say(text, Some((place, gone)));
         let shown = match self.tab {
             Some(cur) if cur == t => None,
             Some(cur) if cur > t => Some(cur - 1),
