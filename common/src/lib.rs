@@ -24,6 +24,7 @@ pub mod filemenu;
 pub mod files;
 pub mod glass;
 pub mod ifeo;
+pub mod import;
 pub mod journal;
 pub mod keys;
 pub mod launch;

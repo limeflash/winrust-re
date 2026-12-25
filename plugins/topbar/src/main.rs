@@ -896,6 +896,7 @@ fn run() {
         let (mut gtok, mut gin): (usize, GdiplusStartupInput) = (0, zeroed());
         gin.GdiplusVersion = 1;
         GdiplusStartup(&mut gtok, &gin, null_mut()); // anti-aliased shapes; fill() falls back to GDI if this failed
+        winrust_common::import::once(); // the settings of WinRust, at the first start: before any of ours is read
         i18n::style::follow_system(); // light or dark, as Windows has it: read here and again on its broadcast
         i18n::style::follow_windows_animations();
         i18n::style::follow_sync(); // and the saved look chosen for that mode ("Follow Windows"), if it changed while the bar was away
