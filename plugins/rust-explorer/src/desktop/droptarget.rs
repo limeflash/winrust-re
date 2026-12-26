@@ -218,7 +218,7 @@ impl IDropTarget_Impl for DropT_Impl {
         let effect = if copy { DROPEFFECT_COPY } else { DROPEFFECT_MOVE };
         unsafe { *e = effect };
         self.dropped(&o, pt, effect);
-        let _ = crate::undo::shell_paste(self.main as *mut c_void, !copy, &paths, &to);
+        crate::files::transfer(self.main as *mut c_void, paths, to, !copy, false, None);
         unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), WM_APP, WPARAM(0), LPARAM(0)); }
         Ok(())
     }

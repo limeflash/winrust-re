@@ -21,7 +21,7 @@ use winrust_ui::{
 use super::{
     backend::{BinDone, BinItem, Do, Found, How, JobEnd, NewType},
     jobview::Bar,
-    live::{MSG_BIN_DONE, MSG_BIN_ITEMS, MSG_DONE, MSG_FOUND, MSG_NEWTYPES, MSG_TAKETAB, MSG_DRAG_DONE, MSG_MENU_OWN, MSG_BACK, MSG_FORWARD, MSG_NET, MSG_NEWTAB, MSG_TAB_HOP,MSG_OPEN,MSG_OPENED, MSG_REGISTER, MSG_PLACES, MSG_CLIPCUE, MSG_SAY, MSG_RELOAD, MSG_RENAME, MSG_THUMB, MSG_TICK, MSG_WATCH, ThumbMsg},
+    live::{MSG_BIN_DONE, MSG_BIN_ITEMS, MSG_CONFLICT, MSG_DONE, MSG_FOUND, MSG_NEWTYPES, MSG_TAKETAB, MSG_DRAG_DONE, MSG_MENU_OWN, MSG_BACK, MSG_FORWARD, MSG_NET, MSG_NEWTAB, MSG_TAB_HOP,MSG_OPEN,MSG_OPENED, MSG_REGISTER, MSG_PLACES, MSG_CLIPCUE, MSG_SAY, MSG_RELOAD, MSG_RENAME, MSG_THUMB, MSG_TICK, MSG_WATCH, ThumbMsg},
     model::*,
 };
 
@@ -818,6 +818,18 @@ impl App for Fm {
                     cx.close_window();
                 }
             }
+            TAG_CONFLICT => {
+                if let Some(p) = self.conflict_ask.take() {
+                    let conflict = match choice {
+                        1 => Some(crate::jobs::Conflict::Rename),
+                        2 => Some(crate::jobs::Conflict::Replace),
+                        _ => None,
+                    };
+                    if let Some(conflict) = conflict {
+                        self.be.run(self.hwnd, Do::Transfer { paths: p.paths, to: p.to, cut: p.cut, from_clip: p.from_clip, conflict });
+                    }
+                }
+            }
             _ => {}
         }
         if choice == TOAST_UNDO as usize {
@@ -833,7 +845,19 @@ impl App for Fm {
             MSG_BACK => self.back(cx),
             MSG_FORWARD => self.forward(cx),
             MSG_RENAME => {
-                if let Some(i) = self.current() {
+                let target = if lp != 0 {
+                    // SAFETY: `lp` is the `Box<PathBuf>` posted by `WinHost::rename_path`, taken back exactly once.
+                    let p = unsafe { *Box::from_raw(lp as *mut PathBuf) };
+                    p.file_name()
+                        .and_then(|n| {
+                            let name = n.to_string_lossy();
+                            self.rows.iter().position(|r| r.name.eq_ignore_ascii_case(&name))
+                        })
+                        .or_else(|| self.current())
+                } else {
+                    self.current()
+                };
+                if let Some(i) = target {
                     self.rename_begin(i, cx);
                 }
             }
@@ -858,6 +882,27 @@ impl App for Fm {
                 let p = unsafe { *Box::from_raw(lp as *mut PathBuf) };
                 self.tab_take(p, cx);
                 super::live::raise(self.hwnd);
+            }
+            MSG_CONFLICT => {
+                // SAFETY: `wp` is the `Box<PendingTransfer>` posted by `live::run`, taken back exactly once.
+                let p = unsafe { *Box::from_raw(wp as *mut PendingTransfer) };
+                let title = t!("Такое имя уже есть", "Name conflict", ja: "名前が重複しています", pt: "Conflito de nome", zh: "名称冲突");
+                let body = match p.clashes.as_slice() {
+                    [one] => tf!("В папке назначения уже есть «{}».", "\u{201C}{}\u{201D} already exists in this folder.", ja: "「{}」はこのフォルダーに既に存在します。", pt: "\u{201C}{}\u{201D} já existe nesta pasta.", zh: "此文件夹中已存在「{}」。", one),
+                    many => tf!("В папке назначения уже есть совпадающих объектов: {}.", "{} items already exist in this folder.", ja: "このフォルダーには {} 個の同名項目が既に存在します。", pt: "{} itens já existem nesta pasta.", zh: "此文件夹中已存在 {} 个同名项目。", many.len()),
+                };
+                self.conflict_ask = Some(p);
+                let mut dlg = Dialog::new(
+                    title,
+                    body,
+                    &[
+                        t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消"),
+                        t!("Сохранить оба", "Keep both", ja: "両方残す", pt: "Manter ambos", zh: "保留两者"),
+                        t!("Заменить", "Replace", ja: "置き換える", pt: "Substituir", zh: "替换"),
+                    ],
+                );
+                dlg.width = 440.0;
+                cx.dialog(TAG_CONFLICT, dlg);
             }
             MSG_NEWTAB => {
                 // SAFETY: `lp` is the `Box<PathBuf>` the bar's menu posted for this message, taken back exactly once.

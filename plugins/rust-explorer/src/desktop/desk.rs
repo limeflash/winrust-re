@@ -533,8 +533,8 @@ pub fn drag_end(h: HWND, list: HWND) -> bool {
         let target = ST.with_borrow(|st| st.rows.get(tgt as usize).filter(|r| r.dir || r.name == recycle::NAME).map(|r| row_path(&st.dir, &r.name)));
         let paths = without_bin(&paths); // the Recycle Bin itself goes nowhere but along with the pointer
         if let (Some(t), false) = (target, paths.is_empty()) {
-            // onto the Recycle Bin: into the bin; onto a folder: into the folder
-            if recycle::is_bin(&t) { let _ = undo::recycle(h as _, &paths); } else { let _ = undo::shell_paste(h as _, true, &paths, &t); }
+            // onto the Recycle Bin: into the bin; onto a folder: into the folder (both via native Rust engine)
+            if recycle::is_bin(&t) { files::delete_to_bin(h, paths); } else { files::transfer(h, paths, t, true, false, None); }
             let _ = dir;
             unsafe { PostMessageW(h, WM_APP, 0, 0) }; // reload: the moved icons are gone from here
             return true;

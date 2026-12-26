@@ -614,12 +614,31 @@ fn partial_name(dst: &Path) -> PathBuf {
     dst.with_file_name(format!("{short}.{:x}-{:x}.partial", std::process::id(), N.fetch_add(1, Relaxed)))
 }
 
+/// How a native transfer handles an item whose name already exists at the destination.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Conflict {
+    /// Keep both: rename the incoming item to `name (2)`.
+    #[default]
+    Rename,
+    /// Overwrite existing files (atomically via `.partial`) and merge existing directories.
+    Replace,
+    /// Leave existing destination files untouched and merge only missing files into existing directories.
+    Skip,
+}
+
 /// Copies one file to `dst`, over nothing. What stands at `dst` afterwards is the whole file or nothing, whatever stopped the copy.
+#[cfg(test)]
 fn copy_file(src: &Path, dst: &Path, size: u64, unbuffered: bool, p: &Progress) -> std::io::Result<()> {
-    if size <= WHOLE {
+    copy_file_with(src, dst, size, unbuffered, false, p)
+}
+
+/// Copies one file to `dst`. When `replace` is true, writes to a `.partial` sibling first and swaps atomically so a failed or
+/// cancelled copy never corrupts the existing file at `dst`.
+fn copy_file_with(src: &Path, dst: &Path, size: u64, unbuffered: bool, replace: bool, p: &Progress) -> std::io::Result<()> {
+    if !replace && size <= WHOLE {
         return copy_bytes(src, dst, size, false, p);
     }
-    if !absent(dst) {
+    if !replace && !absent(dst) {
         p.lost.fetch_add(size, Relaxed);
         return Err(std::io::Error::from_raw_os_error(80)); // the file exists: not found out after all of it was copied
     }
@@ -629,19 +648,31 @@ fn copy_file(src: &Path, dst: &Path, size: u64, unbuffered: bool, p: &Progress) 
         if !matches!(e.raw_os_error(), Some(80 | 183)) { let _ = fs::remove_file(&part); }
         return Err(e);
     }
-    settle(&part, dst, p).inspect_err(|_| {
+    settle_with(&part, dst, replace, p).inspect_err(|_| {
         let _ = fs::remove_file(&part);
         p.bytes.fetch_sub(size, Relaxed);
         p.lost.fetch_add(size, Relaxed);
     })
 }
 
+#[cfg(test)]
+fn settle(part: &Path, dst: &Path, p: &Progress) -> std::io::Result<()> {
+    settle_with(part, dst, false, p)
+}
+
 /// Gives the whole file its name. An antivirus that is reading what was just written may hold a big file for many seconds: it is
 /// waited for half a minute (or until the job is stopped), for without the name all that was copied is thrown away.
-fn settle(part: &Path, dst: &Path, p: &Progress) -> std::io::Result<()> {
+fn settle_with(part: &Path, dst: &Path, replace: bool, p: &Progress) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
-        match crate::recycle::move_new(part, dst) {
+        if replace && let Ok(m) = fs::symlink_metadata(dst) && m.permissions().readonly() {
+            let mut perm = m.permissions();
+            #[allow(clippy::permissions_set_readonly_false)] // Windows only: clearing read-only so explicit Replace can overwrite
+            perm.set_readonly(false);
+            let _ = fs::set_permissions(dst, perm);
+        }
+        let r = if replace { crate::recycle::move_replace(part, dst) } else { crate::recycle::move_new(part, dst) };
+        match r {
             Err(e) if tries < 300 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) && !p.halted() => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -722,9 +753,341 @@ pub fn shell_transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, cut: bool) -> b
 
 /// Copies `from` into `to` (names that exist there get " (2)"); `cut` = a move across drives: the sources go away only when every
 /// file arrived.
+#[cfg(test)]
 pub fn copy(h: isize, from: Vec<PathBuf>, to: PathBuf, cut: bool) -> bool {
+    copy_with(h, from, to, cut, Conflict::Rename)
+}
+
+/// Copies or moves `from` into `to` using the native Rust copier with explicit conflict handling (`Rename`, `Replace`, `Skip`).
+pub fn copy_with(h: isize, from: Vec<PathBuf>, to: PathBuf, cut: bool, conflict: Conflict) -> bool {
     let (label, noun) = named(&from, cut);
-    spawn(h, label, noun, Kind::Copy, move |p| carry(Plan::scan(from, to, cut, p)?, p))
+    spawn(h, label, noun, Kind::Copy, move |p| carry(Plan::scan_with(from, to, cut, conflict, p)?, p))
+}
+
+/// Native Rust file transfer for both copies and moves (same-volume atomic renames, folder merges, cross-volume multi-threaded copies).
+/// Never invokes `IFileOperation` or `explorer.exe`.
+pub fn transfer(h: isize, from: Vec<PathBuf>, to: PathBuf, cut: bool, conflict: Conflict) -> bool {
+    if cut && !from.is_empty() && from.iter().all(|p| same_volume(p, &to)) {
+        let (label, noun) = named(&from, true);
+        return spawn(h, label, noun, Kind::Copy, move |p| move_same_volume(&from, &to, conflict, p));
+    }
+    copy_with(h, from, to, cut, conflict)
+}
+
+/// Moves `from` into `to` on the same volume via `MoveFileExW` (instant atomic rename, recursive merge for clashing directories,
+/// and automatic fallback to native `Plan` copy+delete if a mount point returns `ERROR_NOT_SAME_DEVICE`).
+fn move_same_volume(from: &[PathBuf], to: &Path, conflict: Conflict, p: &Progress) -> Result<(), Failed> {
+    if let Some(why) = into_itself(from, to) {
+        return Err(why.into());
+    }
+    p.total_files.store(from.len() as u64, Relaxed);
+    let mut placed: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut taken = HashSet::new();
+    let mut touched_existing = false;
+    let mut errs: Vec<(String, String)> = Vec::new();
+    let mut asks = HOLDERS;
+    for src in from {
+        if p.halted() {
+            if !placed.is_empty() || touched_existing {
+                crate::undo::record_unsupported();
+            }
+            return Err(cancelled().to_string().into());
+        }
+        let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        p.at.lock().unwrap().clone_from(src);
+        let direct = to.join(&name);
+        if is_itself(src, &direct) {
+            p.files.fetch_add(1, Relaxed);
+            continue;
+        }
+        let src_md = match fs::symlink_metadata(src) {
+            Ok(m) => m,
+            Err(e) => {
+                errs.push((name, why(&e, src, &mut asks)));
+                continue;
+            }
+        };
+        let src_dir = src_md.is_dir() && !src_md.file_type().is_symlink();
+        let target = if conflict == Conflict::Rename || taken.contains(&name.to_lowercase()) {
+            to.join(apart(&name, src_dir, &mut taken, |c| absent(&to.join(c))))
+        } else {
+            taken.insert(name.to_lowercase());
+            direct
+        };
+        let r = if absent(&target) {
+            match crate::recycle::move_new(src, &target) {
+                Ok(()) => {
+                    placed.push((src.clone(), target));
+                    Ok(())
+                }
+                Err(e) if e.raw_os_error() == Some(17) => {
+                    // Mount point on a different underlying volume under the same drive letter: fall back to native copier.
+                    touched_existing = true;
+                    match Plan::scan_with(vec![src.clone()], to.to_path_buf(), true, conflict, p).and_then(|mut plan| plan.run(p)) {
+                        Ok(()) => Ok(()),
+                        Err(f) => {
+                            if f.note == cancelled() {
+                                return Err(f);
+                            }
+                            errs.extend(f.files);
+                            Ok(())
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            touched_existing = true;
+            match fs::symlink_metadata(&target) {
+                Ok(dst_md) if src_dir && dst_md.is_dir() && !dst_md.file_type().is_symlink() => {
+                    merge_dir_move(src, &target, conflict, p, &mut errs, &mut asks)
+                }
+                Ok(_) if conflict == Conflict::Skip => Ok(()),
+                Ok(dst_md) if conflict == Conflict::Replace && !src_dir && !dst_md.is_dir() => {
+                    if dst_md.permissions().readonly() {
+                        let mut perm = dst_md.permissions();
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perm.set_readonly(false);
+                        let _ = fs::set_permissions(&target, perm);
+                    }
+                    match crate::recycle::move_replace(src, &target) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.raw_os_error() == Some(17) => {
+                            match Plan::scan_with(vec![src.clone()], to.to_path_buf(), true, conflict, p).and_then(|mut plan| plan.run(p)) {
+                                Ok(()) => Ok(()),
+                                Err(f) => {
+                                    errs.extend(f.files);
+                                    Ok(())
+                                }
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Ok(_) => Err(std::io::Error::from_raw_os_error(183)),
+                Err(e) => Err(e),
+            }
+        };
+        match r {
+            Ok(()) => _ = p.files.fetch_add(1, Relaxed),
+            Err(e) => errs.push((name, why(&e, src, &mut asks))),
+        }
+    }
+    if errs.is_empty() {
+        if !touched_existing && !placed.is_empty() {
+            crate::undo::record_moved(placed);
+        } else if touched_existing {
+            crate::undo::record_unsupported();
+        }
+        Ok(())
+    } else {
+        if !placed.is_empty() || touched_existing {
+            crate::undo::record_unsupported();
+        }
+        Err(Failed { note: String::new(), files: errs, again: None })
+    }
+}
+
+/// Recursively merges `src_dir` into an existing `dst_dir` on the same volume using native `MoveFileExW`.
+fn merge_dir_move(src_dir: &Path, dst_dir: &Path, conflict: Conflict, p: &Progress, errs: &mut Vec<(String, String)>, asks: &mut u32) -> std::io::Result<()> {
+    for entry in fs::read_dir(src_dir)? {
+        if p.halted() {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        }
+        let entry = entry?;
+        let src = entry.path();
+        let name = entry.file_name();
+        let dst = dst_dir.join(&name);
+        p.at.lock().unwrap().clone_from(&src);
+        let src_md = fs::symlink_metadata(&src)?;
+        let is_dir = src_md.is_dir() && !src_md.file_type().is_symlink();
+        if absent(&dst) {
+            if let Err(e) = crate::recycle::move_new(&src, &dst) {
+                errs.push((src.display().to_string(), why(&e, &src, asks)));
+            }
+        } else if let Ok(dst_md) = fs::symlink_metadata(&dst) {
+            if is_dir && dst_md.is_dir() && !dst_md.file_type().is_symlink() {
+                if let Err(e) = merge_dir_move(&src, &dst, conflict, p, errs, asks) {
+                    errs.push((src.display().to_string(), why(&e, &src, asks)));
+                }
+            } else if conflict == Conflict::Skip {
+                continue;
+            } else if conflict == Conflict::Replace && !is_dir && !dst_md.is_dir() {
+                if dst_md.permissions().readonly() {
+                    let mut perm = dst_md.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perm.set_readonly(false);
+                    let _ = fs::set_permissions(&dst, perm);
+                }
+                if let Err(e) = crate::recycle::move_replace(&src, &dst) {
+                    errs.push((src.display().to_string(), why(&e, &src, asks)));
+                }
+            } else {
+                errs.push((src.display().to_string(), why(&std::io::Error::from_raw_os_error(183), &src, asks)));
+            }
+        }
+    }
+    // Remove source folder only if every child moved out (ignore ERROR_DIR_NOT_EMPTY when items were skipped or failed).
+    match remove_folder(src_dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(145) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Sends `from` to the Recycle Bin in pure Rust (`$Recycle.Bin\<SID>` `$I` + `$R`), with native progress and direct `Ctrl+Z` undo.
+pub fn recycle(h: isize, from: Vec<PathBuf>) -> bool {
+    let n = from.len();
+    let noun = if let [one] = from.as_slice() { super::label(one) } else { super::fm::text::items(n) };
+    let label = tf!("Удаление {}", "Deleting {}", ja: "{} を削除中", pt: "Excluindo {}", zh: "正在删除 {}", noun);
+    spawn(h, label, noun, Kind::Copy, move |p| {
+        p.total_files.store(from.len() as u64, Relaxed);
+        let mut binned = Vec::with_capacity(from.len());
+        let mut errs: Vec<(String, String)> = Vec::new();
+        let mut asks = HOLDERS;
+        for src in &from {
+            if p.halted() {
+                if !binned.is_empty() {
+                    crate::undo::record_binned(binned);
+                }
+                crate::recycle::ask_state(|| {});
+                return Err(cancelled().to_string().into());
+            }
+            p.at.lock().unwrap().clone_from(src);
+            match crate::recycle::send_one(src, &|| p.halted()) {
+                Ok(it) => {
+                    binned.push(it);
+                    p.files.fetch_add(1, Relaxed);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    if !binned.is_empty() {
+                        crate::undo::record_binned(binned);
+                    }
+                    crate::recycle::ask_state(|| {});
+                    return Err(cancelled().to_string().into());
+                }
+                Err(e) => {
+                    let name = src.file_name().map_or_else(|| src.display().to_string(), |n| n.to_string_lossy().into_owned());
+                    errs.push((name, why(&e, src, &mut asks)));
+                }
+            }
+        }
+        if !binned.is_empty() {
+            crate::undo::record_binned(binned);
+        }
+        crate::recycle::ask_state(|| {});
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(Failed { note: String::new(), files: errs, again: None })
+        }
+    })
+}
+
+/// Permanently deletes `from` in pure Rust with live progress, Pause/Cancel, and Restart Manager lock diagnostics.
+pub fn purge(h: isize, from: Vec<PathBuf>) -> bool {
+    let n = from.len();
+    let noun = if let [one] = from.as_slice() { super::label(one) } else { super::fm::text::items(n) };
+    let label = tf!("Удаление {}", "Deleting {}", ja: "{} を削除中", pt: "Excluindo {}", zh: "正在删除 {}", noun);
+    spawn(h, label, noun, Kind::Copy, move |p| {
+        crate::undo::record_unsupported();
+        let mut entries = Vec::new();
+        let mut links = Vec::new();
+        let mut errs: Vec<(String, String)> = Vec::new();
+        let mut asks = HOLDERS;
+        for src in &from {
+            if let Err(e) = walk_links(src, PathBuf::new(), &mut entries, &mut links, &|| p.halted()) {
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    return Err(cancelled().to_string().into());
+                }
+                errs.push((src.display().to_string(), why(&e, src, &mut asks)));
+            }
+        }
+        let total_files = entries.iter().filter(|e| e.2.is_some()).count() as u64 + links.len() as u64;
+        let total_bytes: u64 = entries.iter().filter_map(|e| e.2).sum();
+        p.total_files.store(total_files.max(from.len() as u64), Relaxed);
+        p.total_bytes.store(total_bytes, Relaxed);
+        // Remove directory links/junctions themselves first (never touching their targets).
+        for lnk in &links {
+            if p.halted() {
+                return Err(cancelled().to_string().into());
+            }
+            p.at.lock().unwrap().clone_from(lnk);
+            if let Err(e) = remove_folder(lnk) && e.kind() != std::io::ErrorKind::NotFound {
+                errs.push((lnk.display().to_string(), why(&e, lnk, &mut asks)));
+            }
+            p.files.fetch_add(1, Relaxed);
+        }
+        for (src, _, size, _) in entries.iter().rev() {
+            if p.halted() {
+                return Err(cancelled().to_string().into());
+            }
+            p.at.lock().unwrap().clone_from(src);
+            let r = match size {
+                Some(_) => {
+                    if let Ok(m) = fs::symlink_metadata(src) && m.permissions().readonly() {
+                        let mut perm = m.permissions();
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perm.set_readonly(false);
+                        let _ = fs::set_permissions(src, perm);
+                    }
+                    fs::remove_file(src)
+                }
+                None => remove_folder(src),
+            };
+            match r {
+                Ok(()) => {
+                    if let Some(sz) = size {
+                        p.bytes.fetch_add(*sz, Relaxed);
+                        p.files.fetch_add(1, Relaxed);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errs.push((src.display().to_string(), why(&e, src, &mut asks))),
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(Failed { note: String::new(), files: errs, again: None })
+        }
+    })
+}
+
+/// Synchronously copies (or moves across volumes) a single `src` to exact path `dst` in pure Rust, failing if `dst` exists.
+/// Used by `undo.rs` so cross-volume undo/redo never invokes `IFileOperation` or `explorer.exe`.
+pub fn copy_one_sync(src: &Path, dst: &Path, move_src: bool) -> std::io::Result<()> {
+    if !absent(dst) {
+        return Err(std::io::Error::from_raw_os_error(80));
+    }
+    let Some(parent) = dst.parent() else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "no destination parent"));
+    };
+    let Some(dst_name) = dst.file_name() else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "no destination name"));
+    };
+    let p = Progress::of(String::new(), String::new(), Kind::Whole);
+    let mut entries = Vec::new();
+    let mut links = Vec::new();
+    walk_links(src, PathBuf::from(dst_name), &mut entries, &mut links, &|| false)?;
+    if move_src && !links.is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot move folder link across volumes"));
+    }
+    let left = (0..entries.len()).filter(|&i| entries[i].2.is_some()).collect();
+    let mut plan = Plan {
+        from: vec![src.to_path_buf()],
+        to: parent.to_path_buf(),
+        cut: move_src,
+        conflict: Conflict::Rename,
+        touched_existing: false,
+        placed: vec![(src.to_path_buf(), dst.to_path_buf())],
+        entries,
+        left,
+    };
+    plan.run(&p).map_err(|f| {
+        let msg = f.files.into_iter().map(|(n, w)| format!("{n}: {w}")).collect::<Vec<_>>().join("; ");
+        std::io::Error::other(if msg.is_empty() { f.note } else { msg })
+    })
 }
 
 /// Does what is left of `plan`. What it made is remembered for Ctrl+Z when all of it is there; one that failed or was cancelled left a
@@ -732,7 +1095,13 @@ pub fn copy(h: isize, from: Vec<PathBuf>, to: PathBuf, cut: bool) -> bool {
 fn carry(mut plan: Plan, p: &Progress) -> Result<(), Failed> {
     match plan.run(p) {
         Ok(()) => {
-            if plan.cut { crate::undo::record_moved(plan.placed) } else { crate::undo::record_copied(plan.placed) }
+            if plan.touched_existing || plan.conflict != Conflict::Rename {
+                crate::undo::record_unsupported();
+            } else if plan.cut {
+                crate::undo::record_moved(plan.placed);
+            } else {
+                crate::undo::record_copied(plan.placed);
+            }
             Ok(())
         }
         Err(mut f) => {
@@ -749,6 +1118,8 @@ struct Plan {
     from: Vec<PathBuf>,
     to: PathBuf,
     cut: bool,
+    conflict: Conflict,
+    touched_existing: bool,
     /// Where each of `from` goes (source, the path it gets in `to`).
     placed: Vec<(PathBuf, PathBuf)>,
     entries: Vec<Entry>,
@@ -757,7 +1128,12 @@ struct Plan {
 }
 
 impl Plan {
+    #[cfg(test)]
     fn scan(from: Vec<PathBuf>, to: PathBuf, cut: bool, p: &Progress) -> Result<Plan, Failed> {
+        Self::scan_with(from, to, cut, Conflict::Rename, p)
+    }
+
+    fn scan_with(from: Vec<PathBuf>, to: PathBuf, cut: bool, conflict: Conflict, p: &Progress) -> Result<Plan, Failed> {
         if let Some(why) = into_itself(&from, &to) {
             return Err(why.into());
         }
@@ -766,9 +1142,35 @@ impl Plan {
         let mut placed = vec![];
         let mut taken = HashSet::new();
         let mut unread = None;
+        let mut touched_existing = false;
         for src in &from {
             let name = src.file_name().ok_or_else(|| format!("{}: no name", src.display()))?.to_string_lossy().into_owned();
-            let top = to.join(apart(&name, src.is_dir(), &mut taken, |c| absent(&to.join(c))));
+            let direct = to.join(&name);
+            if cut && is_itself(src, &direct) {
+                continue;
+            }
+            let src_dir = fs::symlink_metadata(src).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+            let top = if conflict == Conflict::Rename || (!cut && is_itself(src, &direct)) || taken.contains(&name.to_lowercase()) {
+                to.join(apart(&name, src_dir, &mut taken, |c| absent(&to.join(c))))
+            } else if absent(&direct) {
+                taken.insert(name.to_lowercase());
+                direct
+            } else {
+                touched_existing = true;
+                let dst_dir = fs::symlink_metadata(&direct).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+                if src_dir && dst_dir {
+                    taken.insert(name.to_lowercase());
+                    direct
+                } else if conflict == Conflict::Skip {
+                    continue;
+                } else if conflict == Conflict::Replace && !src_dir && !dst_dir {
+                    taken.insert(name.to_lowercase());
+                    direct
+                } else {
+                    unread = Some((src.display().to_string(), why(&std::io::Error::from_raw_os_error(183), src, &mut 1)));
+                    break;
+                }
+            };
             placed.push((src.clone(), top.clone()));
             if let Err(e) = walk_links(src, PathBuf::from(top.file_name().unwrap()), &mut entries, &mut links, &|| p.halted()) {
                 unread = Some((src.display().to_string(), why(&e, src, &mut 1)));
@@ -781,15 +1183,23 @@ impl Plan {
         if let Some(one) = unread {
             // nothing was touched: trying again is doing it from the start
             let label = named(&from, cut).0;
-            let again = Retry { label, from: from.clone(), to: to.clone(), cut, go: Box::new(move |h| copy(h, from, to, cut)) };
+            let again = Retry { label, from: from.clone(), to: to.clone(), cut, go: Box::new(move |h| copy_with(h, from, to, cut, conflict)) };
             return Err(Failed { note: String::new(), files: vec![one], again: Some(again) });
         }
         // A move deletes the source tree, and the folder links in it are not copied (a link may point anywhere): refuse before anything is touched.
         if cut && !links.is_empty() {
             return Err(tf!("Ссылку на папку ({}) нельзя перенести на другой диск. Ничего не перенесено.", "A folder link ({}) cannot be moved to another drive. Nothing was moved.", ja: "フォルダー リンク ({}) は別のドライブに移動できません。何も移動されていません。", pt: "Um link de pasta ({}) não pode ser movido para outra unidade. Nada foi movido.", zh: "文件夹链接（{}）无法移动到其他驱动器。未移动任何内容。", links[0].display()).into());
         }
+        if conflict == Conflict::Skip {
+            // Drop skipped files from `entries` so `remove_moved` never deletes a source file that was not copied.
+            let before = entries.len();
+            entries.retain(|e| e.2.is_none() || absent(&to.join(&e.1)));
+            if entries.len() != before {
+                touched_existing = true;
+            }
+        }
         let left = (0..entries.len()).filter(|&i| entries[i].2.is_some()).collect();
-        Ok(Plan { from, to, cut, placed, entries, left })
+        Ok(Plan { from, to, cut, conflict, touched_existing, placed, entries, left })
     }
 
     /// The rest of this plan, to be tried again.
@@ -850,6 +1260,7 @@ impl Plan {
         let next = AtomicU64::new(0);
         let lost: Mutex<Vec<(usize, std::io::Error)>> = Mutex::new(vec![]);
         let cut = self.cut;
+        let replace = self.conflict == Conflict::Replace;
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
@@ -860,7 +1271,7 @@ impl Plan {
                         }
                         let e = &entries[i];
                         p.at.lock().unwrap().clone_from(&e.1);
-                        match copy_file(&e.0, &to.join(&e.1), size(&i), unbuffered, p) {
+                        match copy_file_with(&e.0, &to.join(&e.1), size(&i), unbuffered, replace, p) {
                             Ok(()) => _ = p.files.fetch_add(1, Relaxed),
                             // a move takes the source away anyway: one that somebody else took since the scan (a temporary file, a
                             // download's part) is nothing to wait for, or the move could never be finished
@@ -2091,5 +2502,40 @@ mod tests {
         assert!(!seek_penalty(Path::new(r"Z:\Games")));
         clear_seek_cache();
         assert_eq!(SEEK_CACHE[25].load(Relaxed), 0);
+    }
+
+    #[test]
+    fn native_same_volume_move_and_conflict_modes_work_without_shell() {
+        let d = tmp("native-move-conflict");
+        fs::create_dir_all(d.join("src/fold")).unwrap();
+        fs::create_dir_all(d.join("dst/fold")).unwrap();
+        fs::write(d.join("src/a.txt"), "new-a").unwrap();
+        fs::write(d.join("dst/a.txt"), "old-a").unwrap();
+        fs::write(d.join("src/fold/same.txt"), "new-same").unwrap();
+        fs::write(d.join("src/fold/extra.txt"), "extra").unwrap();
+        fs::write(d.join("dst/fold/same.txt"), "old-same").unwrap();
+
+        // Copy with Skip: keeps existing files and copies only missing ones inside merged folder.
+        let p = Progress::new(String::new(), false);
+        let mut plan = Plan::scan_with(vec![d.join("src/a.txt"), d.join("src/fold")], d.join("dst"), false, Conflict::Skip, &p).ok().expect("scan skip");
+        assert!(plan.run(&p).is_ok());
+        assert_eq!(fs::read_to_string(d.join("dst/a.txt")).unwrap(), "old-a");
+        assert_eq!(fs::read_to_string(d.join("dst/fold/same.txt")).unwrap(), "old-same");
+        assert_eq!(fs::read_to_string(d.join("dst/fold/extra.txt")).unwrap(), "extra");
+
+        // Same-volume move with Replace: atomically replaces clashing files and merges folder.
+        let p = Progress::new(String::new(), false);
+        assert!(move_same_volume(&[d.join("src/a.txt"), d.join("src/fold")], &d.join("dst"), Conflict::Replace, &p).is_ok());
+        assert!(!d.join("src/a.txt").exists() && !d.join("src/fold").exists());
+        assert_eq!(fs::read_to_string(d.join("dst/a.txt")).unwrap(), "new-a");
+        assert_eq!(fs::read_to_string(d.join("dst/fold/same.txt")).unwrap(), "new-same");
+        assert_eq!(fs::read_to_string(d.join("dst/fold/extra.txt")).unwrap(), "extra");
+
+        // copy_one_sync copies to exact target and never overwrites.
+        copy_one_sync(&d.join("dst/a.txt"), &d.join("exact.txt"), false).unwrap();
+        assert_eq!(fs::read_to_string(d.join("exact.txt")).unwrap(), "new-a");
+        assert!(copy_one_sync(&d.join("dst/a.txt"), &d.join("exact.txt"), false).is_err());
+
+        let _ = fs::remove_dir_all(&d);
     }
 }

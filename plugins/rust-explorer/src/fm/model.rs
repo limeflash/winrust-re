@@ -108,6 +108,18 @@ pub const TAG_BIN_EMPTY: u32 = 5;
 pub const TAG_PURGE: u32 = 6;
 /// "Stop and close?" while a job runs or pastes wait (the button 1 does it).
 pub const TAG_CLOSE: u32 = 7;
+/// Native conflict resolution dialog for Paste / Drop onto existing names.
+pub const TAG_CONFLICT: u32 = 8;
+
+/// A Paste or Drop paused on a name conflict, waiting for the user's choice in [`TAG_CONFLICT`].
+#[derive(Clone, Debug)]
+pub struct PendingTransfer {
+    pub paths: Vec<PathBuf>,
+    pub to: PathBuf,
+    pub cut: bool,
+    pub from_clip: bool,
+    pub clashes: Vec<String>,
+}
 
 /// "This PC": the folder that lists the drives. It is no path on disk.
 #[must_use]
@@ -275,6 +287,8 @@ pub struct Fm {
     pub bin_filter: String,
     /// The items a question of the bin is about (their `$I` files), or the files the question of Shift+Del is about.
     pub bin_ask: Vec<PathBuf>,
+    /// A pending Paste/Drop awaiting the user's answer in `TAG_CONFLICT`.
+    pub conflict_ask: Option<PendingTransfer>,
     pub list: ListState,
     pub cols: Columns,
     pub sort: (usize, bool),
@@ -422,6 +436,7 @@ impl Fm {
             bin_wait: false,
             bin_filter: String::new(),
             bin_ask: Vec::new(),
+            conflict_ask: None,
             list: ListState::default(),
             cols,
             sort: (0, true),

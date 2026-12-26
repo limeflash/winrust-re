@@ -63,6 +63,8 @@ pub const MSG_BIN_ITEMS: u32 = WM_APP + 29;
 pub const MSG_NEWTYPES: u32 = WM_APP + 30;
 /// Another window's tab was let go over this one: `lp` is a `Box<PathBuf>`, the folder.
 pub const MSG_TAKETAB: u32 = WM_APP + 31;
+/// A native Paste or Drop hit existing destination names: `wp` is a `Box<PendingTransfer>`.
+pub const MSG_CONFLICT: u32 = WM_APP + 32;
 /// `dwData` of the WM_COPYDATA that hands a tab to a window: its folder in UTF-16.
 pub const COPY_TAB: usize = 0x5753_5442;
 /// WM_CLIPBOARDUPDATE, which `AddClipboardFormatListener` makes the window get.
@@ -146,9 +148,23 @@ impl crate::shellmenu::Win for WinHost {
         unsafe { PostMessageW(h, MSG_RELOAD, 0, 0) };
     }
 
+    fn focus(&self, h: *mut c_void) {
+        raise(h as isize);
+    }
+
     fn rename(&self, h: *mut c_void) {
+        raise(h as isize);
         // SAFETY: a message to the window.
         unsafe { PostMessageW(h, MSG_RENAME, 0, 0) };
+    }
+
+    fn rename_path(&self, h: *mut c_void, p: &std::path::Path) {
+        raise(h as isize);
+        let raw = boxed(p.to_path_buf());
+        // SAFETY: `App::message` reclaims the box on delivery; reclaim here if posting fails.
+        if unsafe { PostMessageW(h, MSG_RENAME, 0, raw) } == 0 {
+            drop(unsafe { Box::from_raw(raw as *mut PathBuf) });
+        }
     }
 
     fn open(&self, h: *mut c_void, p: PathBuf) {
@@ -386,7 +402,19 @@ pub fn run(owner: isize, d: Do) {
         }
         Do::Clip { paths, cut } => _ = crate::sh::clip_set(h, &paths, cut),
         Do::Paste(dir) => defer(move || {
-            crate::paste(hw(owner), &dir);
+            if crate::zipx::split_zip(&dir).is_some() {
+                return;
+            }
+            let Some((paths, cut)) = crate::sh::clip_get() else {
+                crate::paste(hw(owner), &dir);
+                post(owner, MSG_RELOAD);
+                return;
+            };
+            if let Some(pending) = pending_conflict(&paths, &dir, cut, true) {
+                post_boxed(owner, MSG_CONFLICT, pending);
+                return;
+            }
+            crate::files::transfer(hw(owner), paths, dir, cut, true, Some(crate::jobs::Conflict::Rename));
             post(owner, MSG_RELOAD);
         }),
         Do::Shortcuts { dir, of } => defer(move || {
@@ -397,15 +425,11 @@ pub fn run(owner: isize, d: Do) {
             post(owner, MSG_RELOAD);
         }),
         Do::Delete { paths, .. } => defer(move || {
-            // the shell's own confirmation and undo
-            let _ = crate::undo::recycle(hw(owner), &paths);
-            post(owner, MSG_RELOAD);
+            crate::files::delete_to_bin(hw(owner), paths);
         }),
-        Do::Purge { paths, dir } => defer(move || {
-            // the window asked already; what cannot be deleted the shell says itself
-            let _ = crate::sh::fileop(hw(owner), crate::sh::Op::Purge { ask: false }, &paths, &dir);
-            crate::undo::purged(&paths); // what is gone for good is not coming back, and no Ctrl+Z may skip over it
-            post(owner, MSG_RELOAD);
+        Do::Purge { paths, .. } => defer(move || {
+            // the window asked already; delete permanently in pure Rust with progress
+            crate::files::purge_files(hw(owner), paths);
         }),
         Do::Props(p) => crate::properties(&p),
         Do::PropsOf(paths) => defer(move || crate::sh::properties_of(hw(owner), &paths)),
@@ -437,7 +461,15 @@ pub fn run(owner: isize, d: Do) {
             }
         }),
         Do::DropOn { paths, to, copy } => defer(move || {
-            let _ = crate::undo::shell_paste(hw(owner), !copy, &paths, &to);
+            if let Some(pending) = pending_conflict(&paths, &to, !copy, false) {
+                post_boxed(owner, MSG_CONFLICT, pending);
+                return;
+            }
+            crate::files::transfer(hw(owner), paths, to, !copy, false, Some(crate::jobs::Conflict::Rename));
+            post(owner, MSG_RELOAD);
+        }),
+        Do::Transfer { paths, to, cut, from_clip, conflict } => defer(move || {
+            crate::files::transfer(hw(owner), paths, to, cut, from_clip, Some(conflict));
             post(owner, MSG_RELOAD);
         }),
         Do::Zip { dir, paths } => {
@@ -517,6 +549,22 @@ pub fn run(owner: isize, d: Do) {
             });
         }
     }
+}
+
+/// Checks if a local native transfer hits existing names in `to` so `Fm` can show its own dark dialog instead of `IFileOperation`.
+fn pending_conflict(paths: &[PathBuf], to: &std::path::Path, cut: bool, from_clip: bool) -> Option<super::model::PendingTransfer> {
+    if !crate::jobs::can_fast_copy(paths, to) || !crate::jobs::writable(to) || !crate::jobs::clashes(paths, to) {
+        return None;
+    }
+    let clashes: Vec<String> = paths
+        .iter()
+        .filter_map(|p| {
+            let n = p.file_name()?;
+            let dst = to.join(n);
+            (std::fs::symlink_metadata(&dst).is_ok() && !crate::jobs::is_itself(p, &dst)).then(|| n.to_string_lossy().into_owned())
+        })
+        .collect();
+    (!clashes.is_empty()).then(|| super::model::PendingTransfer { paths: paths.to_vec(), to: to.to_path_buf(), cut, from_clip, clashes })
 }
 
 /// What is still to be seen gone for a window that had items of the bin dropped on a window of ours: (window, their `$R` files, until when).

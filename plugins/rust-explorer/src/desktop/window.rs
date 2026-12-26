@@ -123,7 +123,7 @@ pub(crate) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], key: bool) {
         Some(MENU_RUNAS) => run_as(h, &paths[0]),
         Some(MENU_COPY_PATH) => shellmenu::copy_paths_text(h, paths),
         Some(MENU_PROPS) => if one { properties(&paths[0]) } else { sh::properties_of(h, paths) },
-        Some(MENU_DELETE) => { let _ = undo::recycle(h, paths); reload(h); }
+        Some(MENU_DELETE) => { files::delete_to_bin(h, paths.to_vec()); }
         Some(MENU_PIN) => { if let Err(e) = pins::toggle_pin(&paths[0]) { warn(h, &e); } }
         Some(MENU_RENAME) => rename_row(&paths[0]),
         Some(MENU_ZIP) => {
@@ -679,10 +679,11 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                             0x2E if !without_bin(&paths).is_empty() => {
                                 let files = without_bin(&paths);
                                 if GetKeyState(VK_SHIFT as i32) < 0 {
-                                    let _ = sh::fileop(h, sh::Op::Purge { ask: true }, &files, &dir);
-                                    undo::purged(&files); // what is gone for good is not coming back, and no Ctrl+Z may skip over it
+                                    if files::confirm_purge(h, &files) {
+                                        files::purge_files(h, files);
+                                    }
                                 } else {
-                                    let _ = undo::recycle(h, &files);
+                                    files::delete_to_bin(h, files);
                                 }
                             }
                             0x71 => {
@@ -766,6 +767,7 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 let end = *Box::from_raw(wp as *mut jobs::End);
                 cut_finished(end.how == jobs::How::Done);
                 reload(h);
+                bin_changed(h);
                 if end.how == jobs::How::Failed { // no panel here, and no Retry: what is left of the job is let go
                     jobs::take_retry(end.id);
                     MessageBoxW(h, w(&end.text()).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING);

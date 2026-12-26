@@ -7,9 +7,9 @@
 use std::{
     ffi::OsString,
     fs, io,
-    os::windows::ffi::OsStringExt,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf, Prefix},
-    sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed},
 };
 
 /// What the file manager's bin is called on the command line: Explorer's address and the shell's "known folder" name.
@@ -173,7 +173,7 @@ pub fn list_in(dir: &Path) -> Vec<Item> {
 #[must_use]
 pub fn bin_folder_of(p: &Path) -> Option<PathBuf> {
     let Some(Component::Prefix(pre)) = p.components().next() else { return None };
-    let Prefix::Disk(letter) = pre.kind() else { return None };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = pre.kind() else { return None };
     let root = format!("{}:\\", (letter as char).to_ascii_uppercase());
     let sid = user_sid()?;
     drives().contains(&root).then(|| PathBuf::from(format!(r"{root}$Recycle.Bin\{sid}")))
@@ -259,6 +259,147 @@ pub(crate) fn move_new(from: &Path, to: &Path) -> io::Result<()> {
     let (a, b) = (crate::longpath::wide(from), crate::longpath::wide(to));
     // SAFETY: two NUL-terminated paths that outlive the call.
     if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Moves `from` to `to`, replacing an existing file at `to` atomically (`MOVEFILE_REPLACE_EXISTING`).
+pub(crate) fn move_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+    let (a, b) = (crate::longpath::wide(from), crate::longpath::wide(to));
+    // SAFETY: two NUL-terminated paths that outlive the call.
+    if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Strips a `\\?\` verbatim prefix from a standard drive path (`\\?\C:\a` -> `C:\a`) so `$I` stores the standard Windows path.
+fn strip_verbatim(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(rest);
+    }
+    p.to_path_buf()
+}
+
+/// Encodes a Windows 10/11 version-2 `$I` metadata record matching [`parse_info`].
+#[must_use]
+pub(crate) fn encode_info(orig: &Path, size: u64, deleted: u64) -> Vec<u8> {
+    let wide: Vec<u16> = orig.as_os_str().encode_wide().chain([0]).collect();
+    let mut b = Vec::with_capacity(28 + wide.len() * 2);
+    for n in [2u64, size, deleted] {
+        b.extend(n.to_le_bytes());
+    }
+    b.extend((wide.len() as u32).to_le_bytes());
+    b.extend(wide.iter().flat_map(|c| c.to_le_bytes()));
+    b
+}
+
+/// Current UTC timestamp in Windows FILETIME ticks (100 ns intervals since 1601-01-01).
+fn current_filetime() -> u64 {
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    d.as_secs().saturating_add(EPOCH_DIFF_SECS).saturating_mul(10_000_000).saturating_add(u64::from(d.subsec_nanos() / 100))
+}
+
+/// Total logical byte size of `p` for the `$I` record; symlinks and junctions are not followed.
+fn tree_size(p: &Path, stop: &dyn Fn() -> bool) -> io::Result<u64> {
+    if stop() {
+        return Err(io::Error::from(io::ErrorKind::Interrupted));
+    }
+    let m = fs::symlink_metadata(p)?;
+    if !m.is_dir() || m.file_type().is_symlink() {
+        return Ok(m.len());
+    }
+    let mut total = 0u64;
+    for e in fs::read_dir(p)? {
+        if stop() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let e = e?;
+        total = total.saturating_add(tree_size(&e.path(), stop)?);
+    }
+    Ok(total)
+}
+
+fn random_bin_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    const ALPH: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(SEQ.fetch_add(1, Relaxed));
+    h.write_u32(std::process::id());
+    let mut x = h.finish();
+    let mut out = String::with_capacity(6);
+    for _ in 0..6 {
+        out.push(ALPH[(x % 36) as usize] as char);
+        x /= 36;
+    }
+    out
+}
+
+/// Moves `src` into the given `$Recycle.Bin\<SID>` folder in pure Rust (writes a version-2 `$I` record and atomically renames `src` to `$R`).
+/// Never invokes `IFileOperation` or `explorer.exe`.
+pub(crate) fn send_to_bin(bin: &Path, src: &Path, stop: &dyn Fn() -> bool) -> io::Result<Item> {
+    use std::io::Write;
+    let orig = strip_verbatim(src);
+    if orig.components().any(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin")) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "already in Recycle Bin"));
+    }
+    let m = fs::symlink_metadata(&orig)?;
+    let dir = m.is_dir() && !m.file_type().is_symlink();
+    let size = tree_size(&orig, stop)?;
+    let deleted = current_filetime();
+    let ext = if dir {
+        String::new()
+    } else {
+        orig.extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty() && e.len() <= 32 && !crate::jobs::has_invalid_name_chars(e))
+            .map_or_else(String::new, |e| format!(".{e}"))
+    };
+    let meta = encode_info(&orig, size, deleted);
+    for _ in 0..64 {
+        let id = random_bin_id();
+        let info = bin.join(format!("$I{id}{ext}"));
+        let data = bin.join(format!("$R{id}{ext}"));
+        if fs::symlink_metadata(&data).is_ok() {
+            continue;
+        }
+        let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(&info) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = f.write_all(&meta) {
+            drop(f);
+            let _ = fs::remove_file(&info);
+            return Err(e);
+        }
+        drop(f);
+        if let Err(e) = move_new(&orig, &data) {
+            let _ = fs::remove_file(&info);
+            return Err(e);
+        }
+        return Ok(Item { info, data, orig, size, deleted, dir });
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free Recycle Bin id"))
+}
+
+/// Sends `src` to its drive's `$Recycle.Bin\<SID>` in pure Rust without `IFileOperation` or `explorer.exe`.
+pub(crate) fn send_one(src: &Path, stop: &dyn Fn() -> bool) -> io::Result<Item> {
+    let orig = strip_verbatim(src);
+    let bin = bin_folder_of(&orig).ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no recycle bin on this drive"))?;
+    if !bin.is_dir() {
+        fs::create_dir_all(&bin)?;
+        if let Some(root) = bin.parent() {
+            use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW};
+            // SAFETY: NUL-terminated path outliving the call.
+            unsafe { SetFileAttributesW(crate::longpath::wide(root).as_ptr(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) };
+        }
+    }
+    if volume_of(&orig) != volume_of(&bin) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "path is on a mounted volume without a direct Recycle Bin"));
+    }
+    send_to_bin(&bin, &orig, stop)
 }
 
 /// The `n`th name to try for `p`: `p` itself, then "name (2).ext", "name (3).ext"...
@@ -404,7 +545,7 @@ pub fn purge(it: &Item) -> io::Result<()> {
 }
 
 /// Removes a file or a folder tree, read-only files too. Links and junctions are removed, never followed.
-fn remove_all(p: &Path) -> io::Result<()> {
+pub(crate) fn remove_all(p: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(p)?;
     if m.permissions().readonly() {
         let mut pm = m.permissions();
@@ -847,6 +988,44 @@ pub(crate) mod tests {
         assert!(same_drive(p(r"C:\$Recycle.Bin\S-1\$RAB"), p(r"c:\Users\x")));
         assert!(!same_drive(p(r"C:\$Recycle.Bin\S-1\$RAB"), p(r"D:\x")));
         assert!(!same_drive(p(r"C:\a"), p(r"\\server\share\x")) && !same_drive(p(r"\\a\b\c"), p(r"\\a\b\c")) && !same_drive(p(r"C:\a"), p("::bin")));
+    }
+
+    #[test]
+    fn native_recycle_round_trips_files_folders_readonly_and_junctions() {
+        let (root, bin) = sid_bin("native-send", &[]);
+        let f = root.join("archive.zip");
+        fs::write(&f, b"0123456789").unwrap();
+        let ro = root.join("ro.txt");
+        fs::write(&ro, b"ro").unwrap();
+        let mut perm = fs::metadata(&ro).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&ro, perm).unwrap();
+        let dir = root.join("folder");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/a.bin"), b"hello").unwrap();
+
+        let it_f = send_to_bin(&bin, &f, &|| false).unwrap();
+        let it_ro = send_to_bin(&bin, &ro, &|| false).unwrap();
+        let it_d = send_to_bin(&bin, &dir, &|| false).unwrap();
+        assert!(!f.exists() && !ro.exists() && !dir.exists());
+        assert!(it_f.info.file_name().unwrap().to_string_lossy().ends_with(".zip"));
+        assert_eq!((it_f.size, it_ro.size, it_d.size), (10, 2, 5));
+        assert!(!it_f.dir && !it_ro.dir && it_d.dir);
+
+        let listed = list_in(&bin);
+        assert_eq!(listed.len(), 3);
+        let r = apply(BinOp::Restore, &listed);
+        assert_eq!((r.done, r.failed.len()), (3, 0), "{r:?}");
+        assert_eq!(fs::read(&f).unwrap(), b"0123456789");
+        assert_eq!(fs::read(&ro).unwrap(), b"ro");
+        assert_eq!(fs::read(dir.join("sub/a.bin")).unwrap(), b"hello");
+        assert!(list_in(&bin).is_empty());
+
+        let mut p2 = fs::metadata(&ro).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p2.set_readonly(false);
+        let _ = fs::set_permissions(&ro, p2);
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Only lists: the real bin of whoever runs this is read and never changed (`cargo test -- --ignored`).

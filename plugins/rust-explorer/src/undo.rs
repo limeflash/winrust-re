@@ -158,6 +158,13 @@ pub fn record_unsupported() {
     history().unsupported();
 }
 
+/// Items moved to the Recycle Bin by our native engine, ready for Ctrl+Z restore.
+pub fn record_binned(items: Vec<recycle::Item>) {
+    if !items.is_empty() {
+        history().record(Action::Binned(items));
+    }
+}
+
 fn exists(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok()
 }
@@ -230,11 +237,35 @@ fn delete_capture(h: *mut c_void, paths: &[PathBuf]) -> Deleted {
     Deleted { result, gone, items }
 }
 
-/// Delete to the Recycle Bin through the shell (its own question and progress), remembered for the undo.
+/// Delete to the Recycle Bin using native Rust `$Recycle.Bin` handling on local drives (no `IFileOperation` / `explorer.exe`),
+/// falling back to the shell only for paths on drives without a local Recycle Bin (e.g. network shares).
 ///
 /// # Errors
-/// What the shell said (the cancel of its box included).
+/// What the filesystem or shell reported.
 pub fn recycle(h: *mut c_void, paths: &[PathBuf]) -> windows::core::Result<()> {
+    if !paths.is_empty() && paths.iter().all(|p| recycle::bin_folder_of(p).is_some()) {
+        let mut items = Vec::with_capacity(paths.len());
+        let mut first_err: Option<std::io::Error> = None;
+        for p in paths {
+            match recycle::send_one(p, &|| false) {
+                Ok(it) => items.push(it),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        recycle::ask_state(|| {});
+        if first_err.is_none() && !items.is_empty() {
+            history().record(Action::Binned(items));
+            return Ok(());
+        }
+        if !items.is_empty() {
+            record_unsupported();
+        }
+        return first_err.map_or(Ok(()), |e| Err(windows::core::Error::from(e)));
+    }
     let d = delete_capture(h, paths);
     if d.found_all() {
         history().record(Action::Binned(d.items));
@@ -242,13 +273,6 @@ pub fn recycle(h: *mut c_void, paths: &[PathBuf]) -> windows::core::Result<()> {
         record_unsupported();
     }
     d.result
-}
-
-/// Delete for good: what was deleted is not coming back.
-pub fn purged(paths: &[PathBuf]) {
-    if paths.iter().any(|p| !exists(p)) {
-        record_unsupported();
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -298,8 +322,6 @@ enum Step<T> {
     Stale(String),
     /// Something stands in the way or changed: nothing is done to it, it stays in the history.
     Refused(String),
-    /// The user cancelled the shell's box: this item and the rest stay.
-    Cancel,
 }
 
 struct Reversed {
@@ -314,17 +336,13 @@ struct Reversed {
 /// `f` for each item: what was done, what stays, what to tell.
 fn each<I: Clone, O>(items: &[I], mut f: impl FnMut(&I) -> Step<O>) -> (Vec<O>, Vec<I>, Vec<String>) {
     let (mut done, mut left, mut notes) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, it) in items.iter().enumerate() {
+    for it in items {
         match f(it) {
             Step::Done(o) => done.push(o),
             Step::Stale(n) => notes.push(n),
             Step::Refused(n) => {
                 left.push(it.clone());
                 notes.push(n);
-            }
-            Step::Cancel => {
-                left.extend_from_slice(&items[i..]);
-                break;
             }
         }
     }
@@ -357,14 +375,9 @@ fn move_back(h: *mut c_void, p: &Pair) -> Step<Pair> {
     let r = if case_only || jobs::same_volume(cur, want) {
         recycle::move_new(cur, want).map_err(|e| failed_text(want, &e))
     } else {
-        match sh::place_as(h, false, cur, want) {
-            Ok(()) => Ok(()),
-            Err(e) => match cancelled_or(&e, want) {
-                Some(text) => Err(text),
-                None => return Step::Cancel,
-            },
-        }
+        jobs::copy_one_sync(cur, want, true).map_err(|e| failed_text(want, &e))
     };
+    let _ = h;
     match r {
         Ok(()) => Step::Done(Pair { from: cur.clone(), to: want.clone(), seen: Seen::of(want) }),
         Err(text) => Step::Refused(text),
@@ -372,7 +385,7 @@ fn move_back(h: *mut c_void, p: &Pair) -> Step<Pair> {
 }
 
 /// The copy goes to the Recycle Bin, and only when it is as the copy left it.
-fn uncopy(h: *mut c_void, p: &Pair) -> Step<Pair> {
+fn uncopy(_h: *mut c_void, p: &Pair) -> Step<Pair> {
     let dst = &p.to;
     let Some(now) = Seen::of(dst) else { return Step::Stale(missing_text(dst)) };
     if p.seen.as_ref().is_some_and(|s| *s != now) {
@@ -381,14 +394,17 @@ fn uncopy(h: *mut c_void, p: &Pair) -> Step<Pair> {
     if recycle::bin_folder_of(dst).is_none() {
         return Step::Stale(no_bin_text(dst));
     }
-    match sh::fileop(h, sh::Op::Delete, std::slice::from_ref(dst), &PathBuf::new()) {
-        Ok(()) if !exists(dst) => Step::Done(p.clone()),
-        Ok(()) => Step::Refused(failed_text(dst, &t!("не удалено", "not deleted"))),
-        Err(e) => cancelled_or(&e, dst).map_or(Step::Cancel, Step::Refused),
+    match recycle::send_one(dst, &|| false) {
+        Ok(_) if !exists(dst) => {
+            recycle::ask_state(|| {});
+            Step::Done(p.clone())
+        }
+        Ok(_) => Step::Refused(failed_text(dst, &t!("не удалено", "not deleted"))),
+        Err(e) => Step::Refused(failed_text(dst, &e)),
     }
 }
 
-fn copy_again(h: *mut c_void, p: &Pair) -> Step<Pair> {
+fn copy_again(_h: *mut c_void, p: &Pair) -> Step<Pair> {
     let (src, dst) = (&p.from, &p.to);
     if !exists(src) {
         return Step::Stale(missing_text(src));
@@ -399,9 +415,9 @@ fn copy_again(h: *mut c_void, p: &Pair) -> Step<Pair> {
     if let Some(dir) = dst.parent().filter(|d| !d.as_os_str().is_empty() && !exists(d)) {
         return Step::Refused(folder_missing_text(dir));
     }
-    match sh::place_as(h, true, src, dst) {
+    match jobs::copy_one_sync(src, dst, false) {
         Ok(()) => Step::Done(Pair { seen: Seen::of(dst), ..p.clone() }),
-        Err(e) => cancelled_or(&e, dst).map_or(Step::Cancel, Step::Refused),
+        Err(e) => Step::Refused(failed_text(dst, &e)),
     }
 }
 
@@ -485,13 +501,11 @@ fn reverse(h: *mut c_void, a: Action) -> Reversed {
             }
             Step::Stale(n) => r.notes.push(n),
             Step::Refused(n) => (r.left, r.notes) = (Some(Action::Made { path, dir, seen }), vec![n]),
-            Step::Cancel => r.left = Some(Action::Made { path, dir, seen }),
         },
         Action::Gone { path, dir } => match make_again(&path, dir) {
             Step::Done(()) => r.done = Some(Action::Made { seen: Seen::of(&path), path, dir }),
             Step::Stale(n) => r.notes.push(n),
             Step::Refused(n) => (r.left, r.notes) = (Some(Action::Gone { path, dir }), vec![n]),
-            Step::Cancel => r.left = Some(Action::Gone { path, dir }),
         },
         Action::Binned(items) => {
             let (d, l, n) = each(&items, restore_one);
@@ -499,7 +513,7 @@ fn reverse(h: *mut c_void, a: Action) -> Reversed {
         }
         Action::Unbinned(paths) => {
             let mut notes = Vec::new();
-            let mut live = Vec::new();
+            let mut binned = Vec::new();
             let mut stay = Vec::new();
             for p in paths {
                 if !exists(&p) {
@@ -507,23 +521,20 @@ fn reverse(h: *mut c_void, a: Action) -> Reversed {
                 } else if recycle::bin_folder_of(&p).is_none() {
                     notes.push(no_bin_text(&p));
                 } else {
-                    live.push(p);
+                    match recycle::send_one(&p, &|| false) {
+                        Ok(it) => binned.push(it),
+                        Err(e) => {
+                            notes.push(failed_text(&p, &e));
+                            if exists(&p) {
+                                stay.push(p);
+                            }
+                        }
+                    }
                 }
             }
-            if !live.is_empty() {
-                let d = delete_capture(h, &live);
-                if let Err(e) = &d.result
-                    && let Some(text) = cancelled_or(e, &live[0])
-                {
-                    notes.push(text);
-                }
-                stay.extend(live.iter().filter(|p| exists(p)).cloned());
-                if d.found_all() {
-                    r.done = Some(Action::Binned(d.items));
-                } else if !d.gone.is_empty() {
-                    r.unsupported = true;
-                    notes.push(t!("Удалено, но вернуть уже нельзя", "Deleted, but it cannot be undone any more").into());
-                }
+            if !binned.is_empty() {
+                recycle::ask_state(|| {});
+                r.done = Some(Action::Binned(binned));
             }
             (r.left, r.notes) = (some(stay).map(Action::Unbinned), notes);
         }

@@ -160,6 +160,8 @@ pub enum Do {
     /// Starts an OLE drag of the paths (the window sees the drop on itself as a drop).
     Drag(Vec<PathBuf>),
     DropOn { paths: Vec<PathBuf>, to: PathBuf, copy: bool },
+    /// Native Rust file transfer with an explicit conflict decision from the window's dialog.
+    Transfer { paths: Vec<PathBuf>, to: PathBuf, cut: bool, from_clip: bool, conflict: crate::jobs::Conflict },
     Zip { dir: PathBuf, paths: Vec<PathBuf> },
     Extract { dir: PathBuf, paths: Vec<PathBuf> },
     CopyPaths(Vec<PathBuf>),

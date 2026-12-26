@@ -218,8 +218,8 @@ pub(crate) fn make_shortcuts(dir: &Path, targets: &[PathBuf]) -> Result<(), Stri
 
 /// Pastes what is on the system clipboard (files copied or cut here or in any other file manager, or items with no file path that
 /// Explorer copied out of a .zip or a phone).
-/// Copies and moves to another drive run in our own copier (jobs.rs: parallel on SSDs, unbuffered for big files); moves on the
-/// same drive (a rename), shell items, and folders that need elevation go through the shell.
+/// All local filesystem copies, moves, and folder merges run in our native Rust engine (`jobs.rs`); only non-filesystem shell items
+/// (phones/RDP virtual files) or destinations requiring UAC elevation fall back to the shell.
 pub(crate) fn paste(h: HWND, dir: &PathBuf) {
     if zipx::split_zip(dir).is_some() { return; } // an archive is read-only here
     let Some((paths, cut)) = sh::clip_get() else {
@@ -231,51 +231,165 @@ pub(crate) fn paste(h: HWND, dir: &PathBuf) {
         }
         return;
     };
+    transfer(h, paths, dir.clone(), cut, true, None);
+}
+
+/// Transfers `paths` into `dir` (`cut` = move, `from_clip` = clear clipboard on completion when cut) using our native Rust engine.
+/// If `conflict` is `None` and a name clash exists, prompts natively (never `IFileOperation` / `OperationStatusWindow`).
+pub(crate) fn transfer(h: HWND, paths: Vec<PathBuf>, dir: PathBuf, cut: bool, from_clip: bool, conflict: Option<jobs::Conflict>) {
+    if zipx::split_zip(&dir).is_some() || paths.is_empty() { return; }
     // the clipboard keeps a cut until it has arrived: pasting it again meanwhile must not move the same files a second time
-    if cut && on_its_way(&paths) { return; }
-    let merge = cut && folder_merge(&paths, dir);
-    let fast = direct_copy(&paths, dir, cut);
-    if jobs::busy() && (merge || fast) {
-        // one job at a time: this one waits for the running one (the shell, on this thread, would freeze the window, or find a
-        // folder that is still being copied onto itself, #985)
-        enqueue(Queued::new(h as isize, paths, dir.clone(), cut));
+    if cut && from_clip && on_its_way(&paths) { return; }
+    if jobs::can_fast_copy(&paths, &dir) && jobs::writable(&dir) {
+        if cut && paths.iter().all(|p| p.file_name().is_some_and(|n| jobs::is_itself(p, &dir.join(n)))) {
+            return;
+        }
+        let chosen = match conflict {
+            Some(c) => c,
+            None if jobs::clashes(&paths, &dir) => {
+                let Some(c) = ask_conflict_win32(h, &paths, &dir) else { return };
+                c
+            }
+            None => jobs::Conflict::Rename,
+        };
+        if jobs::busy() {
+            enqueue(Queued {
+                id: 0,
+                h: h as isize,
+                label: jobs::named(&paths, cut).0,
+                paths,
+                dir,
+                cut,
+                from_clip,
+                conflict: chosen,
+                again: None,
+            });
+            return;
+        }
+        start_transfer(h as isize, paths, dir, cut, from_clip, chosen);
         return;
     }
-    // A move on the same drive is a rename, quick on the calling thread; only a taken folder name makes it a merge, which the shell does
-    // file by file: that goes to a worker (the shell's own boxes and undo stay), and the window keeps answering (#842)
-    if merge {
-        *PENDING_CUT.lock().unwrap() = paths.clone();
-        if jobs::shell_transfer(h as isize, paths.clone(), dir.clone(), true) { return; }
-        PENDING_CUT.lock().unwrap().clear();
-    }
-    if fast {
-        start_copy(h as isize, paths, dir.clone(), cut);
-    } else if undo::shell_paste(h, cut, &paths, dir).is_ok() && cut {
+    if undo::shell_paste(h, cut, &paths, &dir).is_ok() && cut && from_clip {
         sh::clip_clear();
     }
 }
 
-/// Our own copier can take `paths` into `dir`: not a rename on one drive, no name taken by another item (that goes to the shell, which
-/// asks what to do with it: replace, skip, decide for each; our copier would only rename, #433; a copy into the folder the item is
-/// already in is no clash, our copier makes "name (2)", #831), and no elevation needed.
-fn direct_copy(paths: &[PathBuf], dir: &Path, cut: bool) -> bool {
-    jobs::can_fast_copy(paths, dir) && !(cut && paths.iter().all(|p| jobs::same_volume(p, dir))) && !jobs::clashes(paths, dir) && jobs::writable(dir)
+/// Native Win32 conflict prompt for callers without a custom `winrust-ui` dialog (desktop / folder shell-menu paste).
+/// Yes = Replace/Merge, No = Keep both (rename), Cancel = Abort.
+fn ask_conflict_win32(h: HWND, paths: &[PathBuf], dir: &Path) -> Option<jobs::Conflict> {
+    let clashes: Vec<String> = paths
+        .iter()
+        .filter_map(|p| {
+            let n = p.file_name()?;
+            let dst = dir.join(n);
+            (fs::symlink_metadata(&dst).is_ok() && !jobs::is_itself(p, &dst)).then(|| n.to_string_lossy().into_owned())
+        })
+        .collect();
+    let msg = match clashes.as_slice() {
+        [one] => tf!(
+            "В папке назначения уже есть «{}».\n\nДа — заменить/объединить\nНет — сохранить оба\nОтмена — отменить",
+            "\u{201C}{}\u{201D} already exists in this folder.\n\nYes — Replace / merge\nNo — Keep both\nCancel — Cancel",
+            one
+        ),
+        many => tf!(
+            "В папке назначения уже есть совпадающих объектов: {}.\n\nДа — заменить/объединить\nНет — сохранить оба\nОтмена — отменить",
+            "{} items already exist in this folder.\n\nYes — Replace / merge\nNo — Keep both\nCancel — Cancel",
+            many.len()
+        ),
+    };
+    // SAFETY: NUL-terminated UTF-16 strings outliving MessageBoxW.
+    let ans = unsafe { MessageBoxW(h, w(&msg).as_ptr(), w("WinRust Explorer").as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3) };
+    match ans {
+        IDYES => Some(jobs::Conflict::Replace),
+        IDNO => Some(jobs::Conflict::Rename),
+        _ => None,
+    }
+}
+
+/// Native confirmation for permanent deletion on desktop (`Shift+Del`) or drives without a Recycle Bin.
+pub(crate) fn confirm_purge(h: HWND, paths: &[PathBuf]) -> bool {
+    let msg = match paths {
+        [one] => {
+            let name = one.file_name().map_or_else(|| one.display().to_string(), |n| n.to_string_lossy().into_owned());
+            tf!("Удалить «{}» навсегда?\nВосстановить его потом не получится.", "Delete \u{201C}{}\u{201D} permanently?\nThis can\u{2019}t be undone.", name)
+        }
+        many => tf!("Удалить навсегда объектов: {}?\nВосстановить их потом не получится.", "Delete {} items permanently?\nThis can\u{2019}t be undone.", many.len()),
+    };
+    // SAFETY: NUL-terminated UTF-16 strings outliving MessageBoxW.
+    unsafe { MessageBoxW(h, w(&msg).as_ptr(), w("WinRust Explorer").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES }
+}
+
+/// Moves `paths` to the Recycle Bin using our pure-Rust engine (`$Recycle.Bin\<SID>` `$I` + `$R`), never invoking `IFileOperation` or `explorer.exe`.
+/// For drives without a Recycle Bin (e.g. network shares), asks before permanently deleting in pure Rust.
+pub(crate) fn delete_to_bin(h: HWND, paths: Vec<PathBuf>) {
+    let files: Vec<PathBuf> = paths.into_iter().filter(|p| !recycle::is_bin(p)).collect();
+    if files.is_empty() {
+        return;
+    }
+    if files.iter().all(|p| recycle::bin_folder_of(p).is_some()) {
+        if !jobs::recycle(h as isize, files.clone()) {
+            // A transfer job is already running: recycle on a lightweight background thread so Delete stays responsive and never calls IFileOperation.
+            let owner = h as isize;
+            std::thread::spawn(move || {
+                let mut binned = Vec::with_capacity(files.len());
+                let mut failed = false;
+                for p in &files {
+                    match recycle::send_one(p, &|| false) {
+                        Ok(it) => binned.push(it),
+                        Err(_) => failed = true,
+                    }
+                }
+                if !failed && !binned.is_empty() {
+                    undo::record_binned(binned);
+                } else if !binned.is_empty() {
+                    undo::record_unsupported();
+                }
+                recycle::ask_state(|| {});
+                let msg = if crate::desk() { WM_APP } else { fm::live::MSG_RELOAD };
+                unsafe { PostMessageW(owner as HWND, msg, 0, 0) };
+            });
+        }
+        return;
+    }
+    if confirm_purge(h, &files) {
+        purge_files(h, files);
+    }
+}
+
+/// Permanently deletes `paths` using our pure-Rust engine (`jobs::purge` / `recycle::remove_all`), never invoking `IFileOperation` or `explorer.exe`.
+pub(crate) fn purge_files(h: HWND, paths: Vec<PathBuf>) {
+    let files: Vec<PathBuf> = paths.into_iter().filter(|p| !recycle::is_bin(p)).collect();
+    if files.is_empty() {
+        return;
+    }
+    if !jobs::purge(h as isize, files.clone()) {
+        let owner = h as isize;
+        std::thread::spawn(move || {
+            undo::record_unsupported();
+            for p in &files {
+                let _ = recycle::remove_all(p);
+            }
+            let msg = if crate::desk() { WM_APP } else { fm::live::MSG_RELOAD };
+            unsafe { PostMessageW(owner as HWND, msg, 0, 0) };
+        });
+    }
 }
 
 /// The clipboard is emptied when a move has arrived (cut_finished, from WM_JOB), not before: a failed or cancelled move keeps its cut.
-fn start_copy(h: isize, paths: Vec<PathBuf>, dir: PathBuf, cut: bool) -> bool {
-    if cut { *PENDING_CUT.lock().unwrap() = paths.clone(); }
-    let started = jobs::copy(h, paths, dir, cut);
-    if !started { PENDING_CUT.lock().unwrap().clear(); }
+fn start_transfer(h: isize, paths: Vec<PathBuf>, dir: PathBuf, cut: bool, from_clip: bool, conflict: jobs::Conflict) -> bool {
+    if cut && from_clip { *PENDING_CUT.lock().unwrap() = paths.clone(); }
+    let started = jobs::transfer(h, paths, dir, cut, conflict);
+    if !started && cut && from_clip { PENDING_CUT.lock().unwrap().clear(); }
     started
 }
 
 /// A paste that came while a job was running, or the rest of a failed one that is to be tried again (`again`).
-struct Queued { id: u64, h: isize, label: String, paths: Vec<PathBuf>, dir: PathBuf, cut: bool, again: Option<Box<dyn FnOnce(isize) -> bool + Send>> }
+struct Queued { id: u64, h: isize, label: String, paths: Vec<PathBuf>, dir: PathBuf, cut: bool, from_clip: bool, conflict: jobs::Conflict, again: Option<Box<dyn FnOnce(isize) -> bool + Send>> }
 
 impl Queued {
+    #[cfg(test)]
     fn new(h: isize, paths: Vec<PathBuf>, dir: PathBuf, cut: bool) -> Self {
-        Queued { id: 0, h, label: jobs::named(&paths, cut).0, paths, dir, cut, again: None }
+        Queued { id: 0, h, label: jobs::named(&paths, cut).0, paths, dir, cut, from_clip: true, conflict: jobs::Conflict::Rename, again: None }
     }
 }
 
@@ -313,24 +427,26 @@ pub(crate) fn drop_waiting() {
 /// Retry: goes on with what the job `id` could not do, now or when the job that runs has ended.
 pub(crate) fn retry(h: isize, id: u64) {
     let Some(r) = jobs::take_retry(id) else { return };
-    let q = Queued { id: 0, h, label: r.label, paths: r.from, dir: r.to, cut: r.cut, again: Some(r.go) };
+    let q = Queued { id: 0, h, label: r.label, paths: r.from, dir: r.to, cut: r.cut, from_clip: true, conflict: jobs::Conflict::Rename, again: Some(r.go) };
     if jobs::busy() { enqueue(q) } else { start(q); }
 }
 
 /// A cut of exactly these is being moved, or waits for its turn.
 fn on_its_way(paths: &[PathBuf]) -> bool {
-    *PENDING_CUT.lock().unwrap() == paths || QUEUE.lock().unwrap().iter().any(|q| q.cut && q.paths == paths)
+    *PENDING_CUT.lock().unwrap() == paths || QUEUE.lock().unwrap().iter().any(|q| q.cut && q.from_clip && q.paths == paths)
 }
 
 /// Starts what waited. The disk may have changed meanwhile, so a paste is judged again; what is the shell's goes to a worker too: this
 /// runs inside the window's WM_JOB, where no box may come up. A retry knows its files and where they go.
 fn start(q: Queued) -> bool {
     if let Some(go) = q.again {
-        if q.cut { *PENDING_CUT.lock().unwrap() = q.paths; }
+        if q.cut && q.from_clip { *PENDING_CUT.lock().unwrap() = q.paths; }
         return go(q.h);
     }
-    if direct_copy(&q.paths, &q.dir, q.cut) { return start_copy(q.h, q.paths, q.dir, q.cut); }
-    if q.cut { *PENDING_CUT.lock().unwrap() = q.paths.clone(); }
+    if jobs::can_fast_copy(&q.paths, &q.dir) && jobs::writable(&q.dir) {
+        return start_transfer(q.h, q.paths, q.dir, q.cut, q.from_clip, q.conflict);
+    }
+    if q.cut && q.from_clip { *PENDING_CUT.lock().unwrap() = q.paths.clone(); }
     jobs::shell_transfer(q.h, q.paths, q.dir, q.cut)
 }
 
@@ -346,6 +462,7 @@ fn run_queued() {
 }
 
 /// A move into `dir` that merges: every source is on the drive of `dir` and one of them has the name of a folder already there.
+#[cfg(test)]
 pub(crate) fn folder_merge(paths: &[PathBuf], dir: &Path) -> bool {
     dir.has_root() && !paths.is_empty() && paths.iter().all(|p| p.has_root() && jobs::same_volume(p, dir))
         && paths.iter().any(|p| p.file_name().is_some_and(|n| dir.join(n).is_dir() && !jobs::is_itself(p, &dir.join(n))))

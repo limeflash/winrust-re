@@ -8,9 +8,6 @@ pub enum Op {
     Copy,
     Move,
     Delete,
-    /// Deleted for good, past the Recycle Bin. `ask`: Windows' own "delete permanently?" box asks first (the caller has no question
-    /// of its own to put up).
-    Purge { ask: bool },
 }
 
 /// A known folder where Windows says it is (it may be moved to another drive).
@@ -27,20 +24,7 @@ pub fn init() { unsafe { let _ = OleInitialize(None); } }
 
 use winrust_common::wide_os as wide;
 
-/// The flags of a delete for good (None for the other operations): never the undo that would send it to the Recycle Bin, and Windows'
-/// question only when the caller did not ask.
-fn purge_flags(op: Op) -> Option<FILEOPERATION_FLAGS> {
-    match op {
-        Op::Purge { ask: true } => Some(FILEOPERATION_FLAGS(0)),
-        Op::Purge { ask: false } => Some(FOF_NOCONFIRMATION),
-        _ => None,
-    }
-}
-
-/// Copy / move into `to`, recycle, or delete for good. Must not be called while ST is borrowed (the shell pumps messages).
-/// A name that is taken in `to` gets Explorer's own box (replace, skip, decide for each; a replaced file goes to the Recycle Bin); a copy
-/// into the folder it came from still becomes "name - Copy". Renaming every clash on the quiet doubled folders and left the old file
-/// under the name people open (#433).
+/// Copy / move into `to`, or recycle (shell fallback for non-writable UAC destinations or drives without a local Recycle Bin).
 pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Result<()> {
     if matches!(op, Op::Copy | Op::Move)
         && let Some(why) = crate::jobs::into_itself(from, to)
@@ -50,9 +34,9 @@ pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Result<
     unsafe {
         let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
         fo.SetOwnerWindow(HWND(h))?;
-        fo.SetOperationFlags(purge_flags(op).unwrap_or(if matches!(op, Op::Delete) { FOF_ALLOWUNDO } else { FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR }))?;
+        fo.SetOperationFlags(if matches!(op, Op::Delete) { FOF_ALLOWUNDO } else { FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR })?;
         let item = |p: &PathBuf| SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(p).as_ptr()), None);
-        let dest = if matches!(op, Op::Delete | Op::Purge { .. }) { None } else { Some(item(to)?) };
+        let dest = if matches!(op, Op::Delete) { None } else { Some(item(to)?) };
         // a second source of one name goes in under a numbered one: never onto, or into, the first (a delete has no names)
         let names = if dest.is_some() { crate::jobs::batch_names(from, to) } else { Vec::new() };
         for p in from {
@@ -77,6 +61,7 @@ pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Result<
 
 /// Moves or copies `from` to exactly `to` (its folder and the name it gets there), as the undo needs it: the shell asks about a clash
 /// itself, a replaced file goes to the Recycle Bin. Must not be called while ST is borrowed.
+#[cfg(test)]
 pub fn place_as(h: *mut c_void, copy: bool, from: &std::path::Path, to: &std::path::Path) -> Result<()> {
     let (Some(dir), Some(name)) = (to.parent(), to.file_name()) else { return Err(E_INVALIDARG.into()) };
     unsafe {
