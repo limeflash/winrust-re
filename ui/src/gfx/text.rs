@@ -280,6 +280,32 @@ impl Gfx {
         }
     }
 
+    /// [`Gfx::wrapped`] for drawing: kept with the layouts of one line, so a grid of names does not lay every one of them out
+    /// again each frame. A long text (a note, a list of changes) is drawn alone and would only fill the cache's memory.
+    fn wrapped_kept(&mut self, s: &str, f: Font, w: f32, line: f32, max: usize, centred: bool) -> Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout> {
+        // the place of `align` tells these from the layouts of one line (0..=2), and how many lines there may be
+        let kept = (s.len() <= 256 && max < 200)
+            .then(|| (s.to_owned(), f.size.to_bits(), f.weight, f.tracking.to_bits(), f.tabular, w.to_bits(), line.to_bits(), 8 + max as u8, centred));
+        if let Some(key) = &kept {
+            if let Some(lay) = self.layouts.get(key) {
+                return lay.cast().ok();
+            }
+            if let Some((key, lay)) = self.layouts_old.remove_entry(key) {
+                self.remember(key, lay.clone());
+                return lay.cast().ok();
+            }
+        }
+        let lay = self.wrapped(s, f, w, line, max)?;
+        if centred {
+            // SAFETY: a setting on a layout of ours.
+            unsafe { _ = lay.SetTextAlignment(windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER) };
+        }
+        if let Some((key, l)) = kept.zip(lay.cast().ok()) {
+            self.remember(key, l);
+        }
+        Some(lay)
+    }
+
     /// How many lines `s` takes wrapped to `w` DIPs (at least one).
     pub fn lines(&mut self, s: &str, f: Font, w: f32) -> usize {
         let Some(lay) = self.wrapped(s, f, w, f.size * 1.45, 0) else { return 1 };
@@ -311,11 +337,7 @@ impl Canvas<'_> {
         if c.a <= 0.0 {
             return;
         }
-        let Some(lay) = self.g.wrapped(s, f, r.w, line, max) else { return };
-        if centred {
-            // SAFETY: a setting on a layout of ours.
-            unsafe { _ = lay.SetTextAlignment(windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER) };
-        }
+        let Some(lay) = self.g.wrapped_kept(s, f, r.w, line, max, centred) else { return };
         let (rt, b) = (self.rt(), self.brush(c));
         // SAFETY: drawing inside BeginDraw/EndDraw.
         unsafe { rt.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &lay, &b, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP) };

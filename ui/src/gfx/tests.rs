@@ -355,3 +355,35 @@ fn a_thread_that_showed_a_window_leaves_no_device_behind() {
     let last = (0..3).map(|_| shown()).last().unwrap();
     assert!(last < first + 10, "{first} threads after the first window, {last} after the fourth");
 }
+
+#[test]
+fn a_page_of_icons_with_names_is_not_made_again_each_frame() {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIcon, DestroyIcon};
+    let mut g = gfx();
+    let mut s = Surface::new();
+    let (and, xor) = ([0u8; 32], [0x5au8; 1024]);
+    // SAFETY: plain icons of this test, destroyed below.
+    let icons: Vec<HICON> = (0..60).map(|_| unsafe { CreateIcon(None, 16, 16, 1, 32, and.as_ptr(), xor.as_ptr()) }.expect("an icon")).collect();
+    let mut page = |g: &mut Gfx| {
+        g.paint(&mut s, 640, 480, |c| {
+            for (i, ic) in icons.iter().enumerate() {
+                let r = Rect::new((i % 10) as f32 * 60.0, (i / 10) as f32 * 70.0, 48.0, 48.0);
+                c.icon_shadow(*ic, r, 3.0, 5.0, Rgba::new(0.0, 0.0, 0.0, 0.22));
+                // the boxes among the icons (tiles, a menu) have shadows of many sizes
+                c.shadow(Rect::new(r.x, r.y, 20.0 + i as f32, 20.0), 4.0, 3.0, 7.0, Rgba::new(0.0, 0.0, 0.0, 0.2));
+                c.text_wrapped_centred(&format!("App number {i}"), r, Font::new(12.0, 500), Rgba::pure_white(1.0), 15.0, 2);
+            }
+        })
+        .expect("a frame");
+        let d = g.dev.as_ref().unwrap();
+        // the objects kept, by their addresses: one made again is another object
+        let mut kept: Vec<_> = d.shadows.iter().filter(|(k, _)| k[5] == 1).map(|(_, b)| b.0.as_raw() as usize).chain(g.layouts.values().map(|l| l.as_raw() as usize)).collect();
+        kept.sort_unstable();
+        kept
+    };
+    let first = page(&mut g);
+    assert_eq!(first.len(), 120, "a silhouette and a name for each icon");
+    assert_eq!(page(&mut g), first);
+    // SAFETY: made above; nothing draws them any more.
+    icons.iter().for_each(|&ic| unsafe { _ = DestroyIcon(ic) });
+}

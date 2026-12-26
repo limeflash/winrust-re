@@ -1364,11 +1364,16 @@ pub(crate) unsafe fn render_panel(args: &[String]) {
         if benchmarking {
             let mut bench = Bench::new();
             // `click=<id>`: the panel at rest, then the frames of what that click sets moving (Quick settings' sound list)
-            let t0 = click.map_or(0, |id| {
+            // `settled`: the frames of a panel that has opened (what each mouse move of a drag draws again)
+            let t0 = if click.is_some() || args.iter().any(|a| a == "settled") {
                 let _ = popup.frame(&mut gfx, 2000);
-                let _ = popup.click_id(id);
+                if let Some(id) = click {
+                    let _ = popup.click_id(id);
+                }
                 2000
-            });
+            } else {
+                0
+            };
             for i in 0..120 {
                 windows_sys::Win32::Graphics::Dwm::DwmFlush();
                 ui::gfx::bench_start();

@@ -41,11 +41,7 @@ impl Canvas<'_> {
                 Some((b, _)) => b,
                 None => {
                     let Some(b) = self.shadow_bitmap(t, t, radius, sigma, pad, c) else { return };
-                    let dev = self.dev();
-                    if dev.shadows.len() > 8 {
-                        dev.shadows.clear();
-                    }
-                    dev.shadows.insert(key, (b.clone(), pad));
+                    super::keep_shadow(self.dev(), key, &b, pad);
                     b
                 }
             };
@@ -88,11 +84,7 @@ impl Canvas<'_> {
             Some((b, _)) => b,
             None => {
                 let Some(b) = self.shadow_bitmap(w, h, radius, sigma, pad, c) else { return };
-                let dev = self.dev();
-                if dev.shadows.len() > 8 {
-                    dev.shadows.clear(); // sizes animate; keep only recent ones
-                }
-                dev.shadows.insert(key, (b.clone(), pad));
+                super::keep_shadow(self.dev(), key, &b, pad);
                 b
             }
         };

@@ -177,6 +177,7 @@ struct Device {
     base: Matrix3x2,
     brush: ID2D1SolidColorBrush,
     icons: HashMap<usize, ID2D1Bitmap>,
+    /// Blurred shadows, of boxes and of icons' silhouettes (see `keep_shadow`).
     shadows: HashMap<[u32; 6], (ID2D1Bitmap, f32)>,
     /// The last number of `RETIRED` this device has applied to `icons` and `shadows`.
     retired: u64,
@@ -196,6 +197,18 @@ pub fn retire_icon(icon: HICON) {
     if r.len() > 512 {
         r.remove(0);
     }
+}
+
+/// Keeps a shadow for the next frames. Sizes animate, so only so many are kept; boxes and silhouettes are counted apart, or the
+/// boxes of a frame would push out its icons. The room for silhouettes covers three pages of Start's icons (two show while a
+/// page slides): with less, every frame would blur them all again.
+fn keep_shadow(d: &mut Device, key: [u32; 6], b: &ID2D1Bitmap, pad: f32) {
+    let icon = key[5] == 1;
+    let room = if icon { 128 } else { 9 };
+    if d.shadows.keys().filter(|k| (k[5] == 1) == icon).count() >= room {
+        d.shadows.retain(|k, _| (k[5] == 1) != icon);
+    }
+    d.shadows.insert(key, (b.clone(), pad));
 }
 
 fn drop_icon(d: &mut Device, key: usize) {

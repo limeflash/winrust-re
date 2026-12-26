@@ -61,6 +61,18 @@ impl StartPanel {
                     self.drag = Some(Drag { cell: i, app, from: Some(middle(&self, i)), at, live: true, over: Some(over) });
                 }
             }
+            // an app held between two others, in a tab and in "All apps"
+            "drag-gap" | "drag-gap-all" => {
+                let shown = if state == "drag-gap" { tab(&self, "Work").map(Some) } else { Some(None) };
+                if let Some(t) = shown {
+                    self.show_tab(t);
+                    let from = self.cells.iter().enumerate().find_map(|(i, c)| if let Cell::App(a) = c { Some((i, a.clone())) } else { None });
+                    if let Some((i, app)) = from.filter(|_| self.cells.len() > 3) {
+                        let r = self.lay.cell(3, 0.0);
+                        self.drag = Some(Drag { cell: i, app, from: Some(middle(&self, i)), at: (r.x + 6.0, r.cy() + 22.0), live: true, over: Some(Drop::Gap(3, false)) });
+                    }
+                }
+            }
             "folder" => {
                 if let Some(Cell::Folder { slot, .. }) = cell(&self, "Craft").map(|i| self.cells[i].clone()) {
                     self.open_folder(slot, false);

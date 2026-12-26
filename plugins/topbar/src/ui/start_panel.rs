@@ -215,6 +215,8 @@ enum Drop {
     Tab(usize),
     NewTab,
     Cell(usize),
+    /// Between two apps of the grid: before cell `.0`, or after it (`.1`).
+    Gap(usize, bool),
     /// Held over the grid's left (-1) or right (1) edge: the page turns (the compact view).
     Edge(isize),
 }
@@ -341,10 +343,10 @@ pub struct StartPanel {
     tabs: Tabs,
     /// The data is made up: nothing of the machine is read, shown or started.
     fixed: bool,
-    /// Every app, the pinned ones first: what "All apps" and the picker list.
+    /// Every app in the order of "All apps" (the pinned ones first, unless the user arranged them): what it and the picker list.
     base: Vec<App>,
-    /// How many of them are pinned to Start: they stand first and loose, whatever folder Windows has them in.
-    pinned: usize,
+    /// Those pinned to Start, as the tabs file names them, lower case: they stand loose, whatever folder Windows has them in.
+    pinned: std::collections::HashSet<String>,
     /// "All apps" shows the folders of Windows' own Start menu.
     win: bool,
     /// The folder Windows has an app in (the machine's answer, or the made-up machine's).
@@ -481,41 +483,33 @@ pub struct StartPanel {
     busy_until: u64,
 }
 
-/// The wheel over the grid. A touchpad sends dozens of small events for one swipe (and more while it coasts): one swipe is one
-/// page. A wheel turns one page for a flick, however many notches it has, and goes on page by page while it is kept turning.
-/// The other way answers at once.
+/// The wheel over the grid: one movement is one page, however hard the wheel is spun or the touchpad swiped, and however long
+/// either coasts. The next movement turns the next page; the other way answers at once.
 #[derive(Clone, Copy, Debug, Default)]
 struct WheelGate {
-    /// The last event, and whether it came from a touchpad.
+    /// The last event.
     last: u64,
-    fine: bool,
-    /// When a page was turned last, which way, and whether the gesture going on has turned one.
-    turned: u64,
+    /// Whether the movement going on has turned a page, and which way.
     up: bool,
     done: bool,
 }
 
 impl WheelGate {
-    /// A wheel that is kept turning turns a page this often: about the page's slide (the `K_PAGE` tween runs 300 ms).
-    const REPEAT_MS: u64 = 320;
-    /// Events closer together than this are one gesture.
+    /// Events closer together than this are one movement.
     const GAP_MS: u64 = 200;
 
     /// A wheel event came at `now` (ms), whether it completes a notch or not.
-    fn seen(&mut self, now: u64, fine: bool) {
+    fn seen(&mut self, now: u64) {
         if now.saturating_sub(self.last) >= Self::GAP_MS {
-            (self.done, self.fine) = (false, false);
+            self.done = false;
         }
-        // (one whole notch among the parts does not make the swipe a wheel's)
-        (self.last, self.fine) = (now, self.fine || fine);
+        self.last = now;
     }
 
-    /// A notch at `now`: whether it turns a page.
-    fn turn(&mut self, now: u64, up: bool) -> bool {
-        let ok = !self.done || up != self.up || (!self.fine && now.saturating_sub(self.turned) >= Self::REPEAT_MS);
-        if ok {
-            (self.turned, self.up, self.done) = (now, up, true);
-        }
+    /// A notch: whether it turns a page.
+    fn turn(&mut self, up: bool) -> bool {
+        let ok = !self.done || up != self.up;
+        (self.up, self.done) = (up, true);
         ok
     }
 }
@@ -621,7 +615,7 @@ impl StartPanel {
             tabs: data.tabs,
             fixed: data.apps.is_some(),
             base: data.apps.unwrap_or_default(),
-            pinned: 0,
+            pinned: std::collections::HashSet::new(),
             win: false,
             win_dir: crate::start_demo::win_folder,
             win_dirs: Vec::new(),
@@ -777,16 +771,27 @@ impl StartPanel {
         if !self.fixed {
             // what the user pinned to Start stands first, then ours, the default browser and the built-ins with a glyph, then every other app A to Z
             let mut base = apps::pinned();
-            self.pinned = base.len();
+            self.pinned = base.iter().map(|a| key_of(a).to_lowercase()).collect();
             let pinned: std::collections::HashSet<Vec<u16>> = base.iter().map(|a| a.path.clone()).collect();
             base.extend(apps::launcher_all().into_iter().filter(|a| !pinned.contains(&a.path)));
             self.base = base;
         }
-        self.index = self.base.iter().enumerate().map(|(i, a)| (key_of(a).to_lowercase(), i)).collect();
+        let order = self.tabs.arranged(&self.base_order());
+        self.base = order.into_iter().map(|i| self.base[i].clone()).collect();
+        self.reindex();
         self.fill();
         if self.searching() {
             self.refound();
         }
+    }
+
+    fn reindex(&mut self) {
+        self.index = self.base.iter().enumerate().map(|(i, a)| (key_of(a).to_lowercase(), i)).collect();
+    }
+
+    /// The apps of "All apps" as they stand, as the tabs file has them: each and whether it is pinned to Start.
+    fn base_order(&self) -> Vec<(String, bool)> {
+        self.base.iter().map(key_of).map(|id| { let pin = self.pinned.contains(&id.to_lowercase()); (id, pin) }).collect()
     }
 
     /// The folders of Windows' Start menu for "All apps": every one with two free apps or more. An app is free when no folder of the
@@ -797,8 +802,11 @@ impl StartPanel {
             return out;
         }
         let own: std::collections::HashSet<String> = self.tabs.all.iter().filter_map(|it| if let Item::Folder(f) = it { Some(&f.apps) } else { None }).flatten().map(|a| a.to_lowercase()).collect();
-        for (i, a) in self.base.iter().enumerate().skip(self.pinned) {
+        for (i, a) in self.base.iter().enumerate() {
             let id = key_of(a);
+            if self.pinned.contains(&id.to_lowercase()) {
+                continue;
+            }
             let Some(name) = (self.win_dir)(a).filter(|_| !own.contains(&id.to_lowercase()) && !self.tabs.is_loose(&id)) else { continue };
             match out.iter_mut().find(|f| f.0.eq_ignore_ascii_case(&name)) {
                 Some(f) => f.1.push(i),

@@ -18,7 +18,8 @@
 //! `seen`: the "Make it yours" card was dismissed. `first`: how many tabs stand before "All apps" in the row (no line: none); the
 //! row's first one is shown when Start opens. `all`: the folders of "All apps" (its loose apps are the machine's list).
 //! `tab`: a tab's name and what it holds, in order. `loose`: the apps the user took out of a folder of Windows' own Start menu
-//! (those folders themselves are read from Windows each time and never written here). A line that starts with anything else is
+//! (those folders themselves are read from Windows each time and never written here). `order`: every app of "All apps" as the user
+//! arranged them, once one was moved (`pin:` before those pinned to Start then; see [`Tabs::arranged`]). A line that starts with anything else is
 //! skipped, so a later version can add its own.
 
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ pub const NAME_MAX: usize = 24;
 
 const FILE: &str = "topbar-start-tabs.txt";
 const FOLDER: &str = "folder:";
+const PIN: &str = "pin:";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
@@ -72,6 +74,8 @@ pub struct Tabs {
     pub seen: bool,
     /// Apps that stand loose in "All apps" whatever folder of Windows' own Start menu they are in: the user took them out of it.
     pub loose: Vec<String>,
+    /// Every app of "All apps" in the user's order, and whether it was pinned to Start then; empty until one is moved.
+    order: Vec<(String, bool)>,
     /// Where every change is written; `None` keeps the tabs in memory only (the demo data, the tests).
     file: Option<PathBuf>,
 }
@@ -146,6 +150,7 @@ impl Tabs {
                 Some("seen") => t.seen = true,
                 Some("first") => t.before = fields.next().and_then(|n| n.trim().parse().ok()).unwrap_or(0),
                 Some("loose") => t.loose.extend(fields.filter(|a| !a.is_empty()).map(str::to_string)),
+                Some("order") => t.order.extend(fields.filter(|a| !a.is_empty()).map(|a| a.strip_prefix(PIN).map_or((a.to_string(), false), |a| (a.to_string(), true)))),
                 Some("all") => t.all.extend(fields.filter_map(item).filter(|i| matches!(i, Item::Folder(_)))),
                 Some("tab") => {
                     let name = clean(fields.next().unwrap_or_default());
@@ -181,6 +186,11 @@ impl Tabs {
         }
         if !self.loose.is_empty() {
             out.push_str(&format!("loose\t{}\n", self.loose.join("\t")));
+        }
+        if !self.order.is_empty() {
+            out.push_str("order");
+            self.order.iter().for_each(|(a, pin)| out.push_str(&format!("\t{}{a}", if *pin { PIN } else { "" })));
+            out.push('\n');
         }
         for t in &self.tabs {
             out.push_str(&format!("tab\t{}", t.name));
@@ -312,6 +322,32 @@ impl Tabs {
         } else {
             self.add_app(i, app)
         }
+    }
+
+    // ---- the order of "All apps" ----
+
+    /// The places in `apps` (the machine's order: each app and whether it is pinned to Start) in the user's order. An app that has
+    /// come since, or was pinned or unpinned since, stands after the one it follows in the machine's order.
+    #[must_use]
+    pub fn arranged(&self, apps: &[(String, bool)]) -> Vec<usize> {
+        if self.order.is_empty() {
+            return (0..apps.len()).collect();
+        }
+        let at: std::collections::HashMap<(String, bool), usize> = self.order.iter().enumerate().map(|(i, (a, pin))| ((a.to_lowercase(), *pin), i)).collect();
+        let place = |i: usize| at.get(&(apps[i].0.to_lowercase(), apps[i].1)).copied();
+        let mut out: Vec<usize> = (0..apps.len()).filter(|&i| place(i).is_some()).collect();
+        out.sort_by_key(|&i| place(i));
+        for i in (0..apps.len()).filter(|&i| place(i).is_none()) {
+            let to = i.checked_sub(1).and_then(|before| out.iter().position(|&x| x == before)).map_or(0, |p| p + 1);
+            out.insert(to, i);
+        }
+        out
+    }
+
+    /// The user moved an app of "All apps": all of them as they stand now.
+    pub fn set_order(&mut self, order: Vec<(String, bool)>) {
+        self.order = order;
+        self.changed();
     }
 
     // ---- the folders of Windows' own Start menu ----
@@ -460,6 +496,25 @@ impl Tabs {
         }
         self.changed();
         left
+    }
+
+    /// The slot of an app that stands loose in tab `i`.
+    #[must_use]
+    pub fn slot_of(&self, i: usize, app: &str) -> Option<usize> {
+        self.tabs.get(i)?.items.iter().position(|it| matches!(it, Item::App(a) if same(a, app)))
+    }
+
+    /// A loose app of tab `i` goes before what stands in slot `to` (one past the last: to the end).
+    pub fn move_in_tab(&mut self, i: usize, app: &str, to: usize) -> bool {
+        let Some(from) = self.slot_of(i, app) else { return false };
+        let items = &mut self.tabs[i].items;
+        if to > items.len() || to == from || to == from + 1 {
+            return false;
+        }
+        let it = items.remove(from);
+        items.insert(if to > from { to - 1 } else { to }, it);
+        self.changed();
+        true
     }
 
     /// An app of a folder dropped on the place of another app of it: it takes that place, and the apps between the two move one
@@ -718,5 +773,20 @@ mod tests {
         assert_eq!(t.merge(Place::Tab(0), Onto::Folder(2), "mail", ""), Some(1));
         t.unpack(Place::Tab(0), 1);
         assert_eq!(t.tabs[0].items, vec![app("excel"), app("word"), app("mail"), app("notes")]);
+    }
+
+    #[test]
+    fn the_order_of_all_apps_survives_the_file_and_takes_in_what_is_new() {
+        let list = |s: &str| s.split(' ').map(|a| a.strip_prefix('*').map_or((a.to_string(), false), |a| (a.to_string(), true))).collect::<Vec<_>>();
+        let shown = |t: &Tabs, s: &str| { let l = list(s); t.arranged(&l).into_iter().map(|i| l[i].0.clone()).collect::<Vec<_>>().join(" ") };
+        let mut t = Tabs::memory();
+        assert_eq!(shown(&t, "*p a b c"), "p a b c", "the machine's order until something is moved");
+        t.set_order(list("c *p b a"));
+        let t = Tabs::parse(&t.text());
+        assert_eq!(shown(&t, "*P a b c"), "c P b a");
+        assert_eq!(shown(&t, "*p a b bb c"), "c p b bb a", "a new app follows the one it follows by name");
+        assert_eq!(shown(&t, "*p a c"), "c p a", "one that is gone leaves no gap");
+        assert_eq!(shown(&t, "*p *b a c"), "c p b a", "an app pinned now stands with the pins");
+        assert_eq!(shown(&t, "*c *p a b"), "c p b a");
     }
 }

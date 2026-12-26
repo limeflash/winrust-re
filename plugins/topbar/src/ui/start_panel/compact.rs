@@ -5,7 +5,7 @@
 use super::*;
 
 /// An app's tile and the rounding of a cell in the card.
-const TILE_C: f32 = 48.0;
+pub(super) const TILE_C: f32 = 48.0;
 const CELL_R: f32 = 14.0;
 /// The widest a name under a tile may be before it takes a second line.
 const NAME_W: f32 = 94.0;

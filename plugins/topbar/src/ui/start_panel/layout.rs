@@ -144,6 +144,9 @@ impl Lay {
     }
 }
 
+/// The part of a cell's width at each side where a dragged app goes beside the cell's app, not into a folder with it.
+const GAP_SIDE: f32 = 0.24;
+
 /// The room inside the compact card at its sides.
 const PAD: f32 = 20.0;
 
@@ -719,6 +722,41 @@ impl StartPanel {
             return None;
         }
         let per = self.lay.per_page();
-        (self.page * per..self.cells.len().min((self.page + 1) * per)).find(|&i| Some(i) != from && self.lay.cell(i, self.page as f32).contains(x, y)).map(Drop::Cell)
+        let mut shown = self.page * per..self.cells.len().min((self.page + 1) * per);
+        let on = shown.find(|&i| self.lay.cell(i, self.page as f32).contains(x, y));
+        // the sides of a cell are the places beside it
+        if self.picking.is_none() {
+            let gap = match on {
+                Some(i) => {
+                    let r = self.lay.cell(i, self.page as f32);
+                    let side = (x - r.x) / r.w;
+                    if side < GAP_SIDE { Some((i, false)) } else if side > 1.0 - GAP_SIDE { Some((i, true)) } else { None }
+                }
+                // past the last app: the end of the tab
+                None => self.cells.len().checked_sub(1).map(|i| (i, true)),
+            };
+            if let Some((i, after)) = gap {
+                // beside its own place it stays where it is
+                let to = i + usize::from(after);
+                return from.is_none_or(|f| to != f && to != f + 1).then_some(Drop::Gap(i, after));
+            }
+        }
+        on.filter(|&i| Some(i) != from).map(Drop::Cell)
+    }
+
+    /// How far cell `i` steps aside for an app held between it and its neighbour (-1..1, to the left or to the right).
+    pub(super) fn aside(&self, i: usize) -> f32 {
+        let Some(Drop::Gap(g, after)) = self.drag.as_ref().filter(|d| d.live).and_then(|d| d.over) else { return 0.0 };
+        let (to, cols) = (g + usize::from(after), self.lay.cols);
+        // only the two of the same row: the place at the end of a row has no neighbour on its right
+        if i / cols != g / cols {
+            0.0
+        } else if i + 1 == to {
+            -1.0
+        } else if i == to {
+            1.0
+        } else {
+            0.0
+        }
     }
 }

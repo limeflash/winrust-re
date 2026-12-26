@@ -111,12 +111,33 @@ pub(crate) unsafe fn read_volume() {
     VOL.set(v.unwrap_or((-1, false)));
 }
 
-pub(crate) unsafe fn set_volume(v: i32) {
-    if let Some(e) = endpoint() {
-        let _ = e.SetMasterVolumeLevelScalar(v.clamp(0, 100) as f32 / 100.0, null());
-        let _ = e.SetMute(v <= 0, null()); // some drivers still play at 0 (after upstream #340)
-        read_volume();
-    }
+/// The volume for a slider that is being dragged: shown at once, and set by a worker. The sound service (and the driver behind
+/// it) may take longer than a frame for each level, and the panel is drawn on this thread.
+pub(crate) fn set_volume_soon(v: i32) {
+    static WRITER: crate::latest::Latest = crate::latest::Latest::new();
+    let v = v.clamp(0, 100);
+    VOL.set((v, v == 0));
+    WRITER.send(v, |next| {
+        // SAFETY: COM on a thread of our own, let go before the thread ends; the endpoint is dropped before that.
+        unsafe {
+            let co = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            {
+                let e = (|| -> windows::core::Result<IAudioEndpointVolume> {
+                    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                    en.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)
+                })();
+                if let Ok(e) = e {
+                    while let Some(v) = next() {
+                        let _ = e.SetMasterVolumeLevelScalar(v as f32 / 100.0, null());
+                        let _ = e.SetMute(v == 0, null()); // some drivers still play at 0 (after upstream #340)
+                    }
+                }
+            }
+            if co.is_ok() {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    });
 }
 
 pub(crate) unsafe fn add_volume(delta: i32) {
@@ -166,25 +187,59 @@ pub(crate) unsafe fn volume_shown() -> bool {
     ui::osd::show(vol, ui::osd::place((mon.rect.0, mon.rect.1, mon.w(), mon.h()), over, mon.scale()), mon.scale())
 }
 
-thread_local! {
-    static WLAN: Cell<usize> = const { Cell::new(0) }; // WLAN client handle, opened once (opening it talks to wlansvc every time)
+static WLAN: std::sync::Mutex<usize> = std::sync::Mutex::new(0); // WLAN client handle, opened once (opening it talks to wlansvc every time)
+
+/// The signal (-1: not on Wi-Fi), whether there is internet, and whether a cable carries it.
+type NetNow = (i32, bool, bool);
+static NET_READ: std::sync::Mutex<Option<NetNow>> = std::sync::Mutex::new(None);
+
+/// Reads the network's state behind the bar (`take_net` shows it): the read takes some 10 ms, more than a frame, and would
+/// stop whatever moves on the bar's thread.
+pub(crate) fn read_net_soon() {
+    static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if READING.swap(true, Relaxed) {
+        return;
+    }
+    let read = std::thread::Builder::new().spawn(|| {
+        // SAFETY: network calls that belong to no thread.
+        let now = unsafe { read_net() };
+        *NET_READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        READING.store(false, Relaxed);
+    });
+    if read.is_err() {
+        READING.store(false, Relaxed);
+    }
 }
 
-pub(crate) unsafe fn read_wifi() {
-    let mut h: HANDLE = WLAN.get() as HANDLE;
+/// Shows the last read of the network's state, if one has come in.
+pub(crate) fn take_net() {
+    if let Some(now) = NET_READ.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        show_net(now);
+    }
+}
+
+pub(crate) fn show_net((signal, inet, wired): NetNow) {
+    WIFI.set(signal);
+    INET.set(inet);
+    WIRED.set(wired);
+}
+
+pub(crate) unsafe fn read_net() -> NetNow {
+    let mut wlan = WLAN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h: HANDLE = *wlan as HANDLE;
     let mut q = -1;
     if h.is_null() {
         let mut ver = 0u32;
         if !winrust_common::wlan_api() || WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
             h = null_mut();
         }
-        WLAN.set(h as usize);
+        *wlan = h as usize;
     }
     if !h.is_null() {
         let mut list: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
         if WlanEnumInterfaces(h, null(), &mut list) != 0 {
             WlanCloseHandle(h, null()); // stale handle (service restarted): reopen next time
-            WLAN.set(0);
+            *wlan = 0;
         } else {
             let l = &*list;
             for i in 0..l.dwNumberOfItems as usize {
@@ -203,7 +258,6 @@ pub(crate) unsafe fn read_wifi() {
             WlanFreeMemory(list as *const _);
         }
     }
-    WIFI.set(q);
     // Windows' own verdict (the same one its tray icon shows): a connection without internet is not "online"
     use windows_sys::Win32::Networking::WinSock::{NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintConstrainedInternetAccess, NetworkConnectivityLevelHintInternetAccess};
     type Hint = unsafe extern "system" fn(*mut NL_NETWORK_CONNECTIVITY_HINT) -> u32;
@@ -218,11 +272,11 @@ pub(crate) unsafe fn read_wifi() {
     });
     let mut hint: NL_NETWORK_CONNECTIVITY_HINT = zeroed();
     // a failed or missing call (old Windows) counts as online: never show "no internet" on a guess
-    INET.set(get.is_none_or(|f| f(&mut hint) != 0) || {
+    let inet = get.is_none_or(|f| f(&mut hint) != 0) || {
         let lvl = hint.ConnectivityLevel;
         lvl == NetworkConnectivityLevelHintInternetAccess || lvl == NetworkConnectivityLevelHintConstrainedInternetAccess
-    });
-    WIRED.set(wired_in_use());
+    };
+    (q, inet, wired_in_use())
 }
 
 /// A real adapter that is not Wi-Fi carries the default route: a plugged-in cable outranks a Wi-Fi adapter that is still connected,

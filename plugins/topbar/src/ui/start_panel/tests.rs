@@ -401,24 +401,84 @@ fn typing_in_the_picker_narrows_its_apps_and_runs_no_search() {
 }
 
 #[test]
-fn the_wheel_turns_one_page_for_a_flick_and_goes_on_while_it_is_turned() {
+fn one_movement_of_the_wheel_turns_one_page_however_hard_it_is_spun() {
     // events of (time, notch up); a page turned is counted
-    let pages = |fine: bool, events: &[(u64, bool)]| {
+    let pages = |events: &[(u64, bool)]| {
         let mut g = super::WheelGate::default();
-        events.iter().filter(|&&(t, up)| { g.seen(t, fine); g.turn(t, up) }).count()
+        events.iter().filter(|&&(t, up)| { g.seen(t); g.turn(up) }).count()
     };
     let every = |n: u64, ms: u64| (0..n).map(|i| (10_000 + i * ms, false)).collect::<Vec<_>>();
-    assert_eq!(pages(false, &every(3, 60)), 1, "a flick of three notches is one page");
-    assert_eq!(pages(false, &every(5, 250)), 5, "notch by notch: every notch is a page");
-    assert_eq!(pages(false, &every(21, 100)), 6, "kept turning for two seconds: page after page");
-    assert_eq!(pages(true, &every(60, 16)), 1, "a swipe on a touchpad with its coasting is one page");
+    assert_eq!(pages(&every(3, 60)), 1, "a flick of three notches is one page");
+    assert_eq!(pages(&every(5, 250)), 5, "notch by notch: every notch is a page");
+    assert_eq!(pages(&every(40, 50)), 1, "a hard spin that coasts for two seconds is still one page");
+    assert_eq!(pages(&every(60, 16)), 1, "a swipe on a touchpad with its coasting is one page");
     let mut two = every(60, 16);
     two.push((10_000 + 59 * 16 + 250, false));
-    assert_eq!(pages(true, &two), 2, "the next swipe turns the next page");
-    assert_eq!(pages(false, &[(10_000, false), (10_050, true)]), 2, "back at once");
-    let mut g = super::WheelGate::default();
-    let turned = (0..60u64).filter(|i| { g.seen(10_000 + i * 16, i % 10 != 0); g.turn(10_000 + i * 16, false) }).count();
-    assert_eq!(turned, 1, "a swipe with a whole notch in it here and there is still one");
+    assert_eq!(pages(&two), 2, "the next swipe turns the next page");
+    assert_eq!(pages(&[(10_000, false), (10_050, true)]), 2, "back at once");
+}
+
+/// The names of the cells as they stand.
+fn names(p: &StartPanel) -> Vec<String> {
+    p.cells.iter().map(|c| match c { Cell::App(a) => a.name.clone(), Cell::Folder { name, .. } => name.clone() }).collect()
+}
+
+#[test]
+fn an_app_dropped_between_two_of_its_tab_stands_there() {
+    for mut p in [panel(), compact()] {
+        let work = p.tabs.tabs.iter().position(|t| t.name == "Work").unwrap();
+        p.show_tab(Some(work));
+        let was = names(&p);
+        let first = p.cells.iter().position(|c| matches!(c, Cell::App(_))).unwrap();
+        assert!(was.len() > first + 2, "{was:?}");
+        // carries the app of cell `from` to the point `side` (0..1) of cell `to`
+        let carry = |p: &mut StartPanel, from: usize, to: usize, side: f32| {
+            let (a, b) = (p.lay.cell(from, 0.0), p.lay.cell(to, 0.0));
+            let mut cx = press(p, middle(a));
+            p.drag(from as i32, b.x + b.w * side, b.cy());
+            let over = p.drag.as_ref().and_then(|d| d.over);
+            p.released(from as i32, &mut cx);
+            over
+        };
+        // its own two sides leave it where it is
+        assert_eq!(carry(&mut p, first, first + 1, 0.1), None);
+        assert_eq!(names(&p), was);
+        assert_eq!(carry(&mut p, first, first + 2, 0.9), Some(Drop::Gap(first + 2, true)));
+        let mut want = was.clone();
+        let it = want.remove(first);
+        want.insert(first + 2, it);
+        assert_eq!(names(&p), want, "forward: after the app it was held beside");
+        assert!(p.folder.is_none(), "no folder is made");
+        assert_eq!(carry(&mut p, first + 2, first, 0.1), Some(Drop::Gap(first, false)));
+        assert_eq!(names(&p), was, "and back before the first");
+        // the middle of an app is still a drop on it
+        assert_eq!(carry(&mut p, first, first + 2, 0.5), Some(Drop::Cell(first + 2)));
+    }
+}
+
+#[test]
+fn an_app_dropped_between_two_of_all_apps_stands_there_beside_a_folder_too() {
+    for mut p in [panel(), compact()] {
+        let carry = |p: &mut StartPanel, name: &str, onto: &str, side: f32| {
+            let (from, to) = (cell_named(p, name), cell_named(p, onto));
+            let (a, b) = (p.lay.cell(from, 0.0), p.lay.cell(to, 0.0));
+            let mut cx = press(p, middle(a));
+            p.drag(from as i32, b.x + b.w * side, b.cy());
+            p.released(from as i32, &mut cx);
+        };
+        let n = p.cells.len();
+        carry(&mut p, "Spotify", "Claude", 0.1);
+        assert_eq!(names(&p)[..3], ["Spotify", "Claude", "File manager"]);
+        carry(&mut p, "Claude", "Craft", 0.9);
+        assert_eq!(cell_named(&p, "Claude"), cell_named(&p, "Craft") + 1, "after a folder");
+        carry(&mut p, "Spotify", "Craft", 0.1);
+        assert_eq!(cell_named(&p, "Spotify") + 1, cell_named(&p, "Craft"), "before a folder");
+        let now = names(&p);
+        assert_eq!(now.len(), n, "nothing is lost or merged");
+        // the list is read again (an app was installed): the order holds
+        p.update();
+        assert_eq!(names(&p), now);
+    }
 }
 
 #[test]
@@ -793,7 +853,7 @@ fn a_popup_of_the_launcher_covers_the_screen_and_draws_every_state() {
     let anchor = Anchor { side: Side::Bottom, button: (552, 852, 594, 894), bar: (0, 844, 1440, 900), screen: (1440, 900), origin: (0, 0) };
     assert_eq!(StartPanel::bar_room(&anchor, 1.0), 56.0);
     let mut grab = |_x, _y, w: i32, h: i32| Some(vec![0xff10_1010u32; (w * h) as usize]);
-    for state in ["default", "tab", "picker", "newtab", "rename", "drag-tab", "drag-chip", "drag-app", "welcome", "empty", "folder", "fodrag", "folder-new", "menu-app", "menu-folder", "menu-tab", "recent", "recent-img", "norecent", "kb", "many", "notabs", "toast"] {
+    for state in ["default", "tab", "picker", "newtab", "rename", "drag-tab", "drag-chip", "drag-gap", "drag-gap-all", "drag-app", "welcome", "empty", "folder", "fodrag", "folder-new", "menu-app", "menu-folder", "menu-tab", "recent", "recent-img", "norecent", "kb", "many", "notabs", "toast"] {
         let panel = StartPanel::with_data(demo::data(state, 3), Side::Bottom, 56.0).in_state(state);
         let mut p = Popup::new(&mut g, Box::new(panel), anchor, 0, &mut grab);
         assert_eq!(p.rect(), (0, 0, 1440, 900), "{state}");
@@ -1534,7 +1594,7 @@ fn a_popup_of_the_card_draws_every_state_dims_nothing_and_leaves_the_rest_of_the
         // a second monitor to the right of a 1440 wide one
         let anchor = Anchor { side: Side::Bottom, button: (px(552.0), px(852.0), px(594.0), px(894.0)), bar: (0, px(844.0), px(1440.0), px(900.0)), screen: (px(1440.0), px(900.0)), origin: (1440, 0) };
         let mut grab = |_x, _y, w: i32, h: i32| Some(vec![0xff10_1010u32; (w * h) as usize]);
-        for state in ["default", "page2", "work", "many", "picker", "addtab", "rename", "empty", "fo2", "fo9", "fo16", "foren", "fodrag", "drag-tab", "drag-chip", "drag-plus", "drag-app", "menu-edge", "menu-edge-folders", "menu-left", "power", "ask", "first", "recent", "norec", "kb", "toast"] {
+        for state in ["default", "page2", "work", "many", "picker", "addtab", "rename", "empty", "fo2", "fo9", "fo16", "foren", "fodrag", "drag-tab", "drag-chip", "drag-gap", "drag-gap-all", "drag-plus", "drag-app", "menu-edge", "menu-edge-folders", "menu-left", "power", "ask", "first", "recent", "norec", "kb", "toast"] {
             let panel = StartPanel::with_data(demo::board(match state { "foren" => "fo4", "fodrag" => "fo9", s => s }, 1), Side::Bottom, 56.0).compact_on(true, false, None).on_screen((1440.0, 900.0)).in_state(state);
             let mut p = Popup::new(&mut g, Box::new(panel), anchor, 0, &mut grab);
             let shown = p.frame(&mut g, 0);
@@ -1655,7 +1715,7 @@ fn an_app_pinned_to_start_stands_loose_whatever_folder_windows_has_it_in() {
     let i = p.base.iter().position(|a| a.name == "Services").unwrap();
     let app = p.base.remove(i);
     p.base.insert(0, app);
-    p.pinned = 1;
+    p.pinned.insert(key_of(&p.base[0]).to_lowercase());
     p.update();
     assert_eq!((cell_named(&p, "Services"), kids(&p, "Windows Tools").len()), (0, 4));
 }

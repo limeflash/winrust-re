@@ -281,9 +281,8 @@ pub trait Content {
     }
     /// The wheel turned over the panel at a point of the box (`up`: away from the user).
     fn wheel(&mut self, _x: f32, _y: f32, _up: bool) {}
-    /// A wheel message came, before the notches it completes (it may complete none); `fine`: from a touchpad or a wheel that
-    /// reports parts of a notch.
-    fn wheel_seen(&mut self, _fine: bool) {}
+    /// A wheel message came, before the notches it completes (it may complete none).
+    fn wheel_seen(&mut self) {}
     /// Files dropped on the panel.
     fn files(&mut self, _paths: Vec<String>, _cx: &mut Cx) {}
     /// The panel stays open when a file drag that began in another window takes the focus.
@@ -900,9 +899,8 @@ impl Popup {
     pub fn wheel(&mut self, x: i32, y: i32, delta: i32) {
         if self.closing.is_none() {
             let (lx, ly) = self.local(x, y);
-            let fine = delta % NOTCH != 0 || self.turned != 0;
             let n = notches(&mut self.turned, delta);
-            self.content.wheel_seen(fine);
+            self.content.wheel_seen();
             for _ in 0..n.abs() {
                 self.content.wheel(lx, ly, n > 0);
             }

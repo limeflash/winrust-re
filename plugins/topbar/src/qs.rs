@@ -107,12 +107,15 @@ fn read_brightness() {
     }
 }
 
-/// Writes the level the knob is at when the write runs: of the writes a drag starts, the last to run still sets the last level.
-fn set_brightness() {
-    std::thread::spawn(|| {
-        let b = BRIGHT.load(Relaxed).clamp(0, 100) as u8;
-        if lcd_io(0x23_049C, Some([3, b, b])).is_none() {
-            crate::wmi::set_brightness(b);
+/// Writes the level the knob is at. One write at a time: through WMI one takes longer than the knob needs for the next percent.
+fn set_brightness(level: i32) {
+    static WRITER: crate::latest::Latest = crate::latest::Latest::new();
+    WRITER.send(level.clamp(0, 100), |next| {
+        while let Some(v) = next() {
+            let b = v as u8;
+            if lcd_io(0x23_049C, Some([3, b, b])).is_none() {
+                crate::wmi::set_brightness(b);
+            }
         }
     });
 }
@@ -195,7 +198,35 @@ unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<NetInfo>, Opt
     (out, conn)
 }
 
-unsafe fn read_nets() {
+/// The last read of the networks that the panel has not taken yet.
+static NETS_READ: std::sync::Mutex<Option<(Vec<NetInfo>, Option<Conn>)>> = std::sync::Mutex::new(None);
+
+/// Reads the networks again, behind the panel, which takes them on its next frame: the Wi-Fi service answers in some 40 ms, and
+/// a click that opens the panel waited for it. `scan`: the adapters look around first; what they find shows in later reads.
+pub(crate) fn read_nets_soon(scan: bool) {
+    static QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static SCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SCAN.fetch_or(scan, Relaxed);
+    if QUEUED.swap(true, Relaxed) {
+        return; // one is queued and has not started: it will read what this one would
+    }
+    std::thread::spawn(|| {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        QUEUED.store(false, Relaxed); // from here a new request must read again
+        // SAFETY: WLAN calls with handles of their own.
+        let read = unsafe {
+            if SCAN.swap(false, Relaxed) {
+                for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null()));
+            }
+            read_nets()
+        };
+        *NETS_READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
+        ui::panel::refresh();
+    });
+}
+
+unsafe fn read_nets() -> (Vec<NetInfo>, Option<Conn>) {
     let mut nets: Vec<NetInfo> = vec![];
     let mut conn: Option<Conn> = None;
     for_each_wlan(|h, g| {
@@ -214,6 +245,14 @@ unsafe fn read_nets() {
     });
     nets.sort_by_key(|n| (!n.connected, -n.q));
     nets.truncate(8);
+    (nets, conn)
+}
+
+/// Takes a read that finished since the last frame.
+fn take_nets() {
+    // SAFETY: the clock.
+    let now = unsafe { now_ms() };
+    let Some((nets, conn)) = NETS_READ.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     NETS.set(nets);
     CONN.set(conn);
     // the joining animation ends when the network shows up as connected, or gives up after 25 s
@@ -222,7 +261,7 @@ unsafe fn read_nets() {
         if on.as_deref() == Some(ssid.as_str()) {
             CONNECTING.set(None);
             NOTE.set(String::new());
-        } else if now_ms().saturating_sub(t0) > 25_000 {
+        } else if now.saturating_sub(t0) > 25_000 {
             CONNECTING.set(None);
             NOTE.set(tf!("Не удалось подключиться к «{ssid}»", "Could not connect to “{ssid}”", ja: "「{ssid}」に接続できませんでした", pt: "Não foi possível conectar a “{ssid}”", zh: "无法连接到“{ssid}”"));
         }
@@ -241,7 +280,7 @@ unsafe fn forget(ssid: &str) {
     let mut ok = false;
     for_each_wlan(|h, g| ok |= WlanDeleteProfile(h, g, w.as_ptr(), null()) == 0);
     NOTE.set(if ok { tf!("Сеть «{ssid}» забыта", "Forgot “{ssid}”", ja: "「{ssid}」を削除しました", pt: "“{ssid}” esquecida", zh: "已忘记“{ssid}”") } else { tf!("Не удалось забыть «{ssid}»", "Could not forget “{ssid}”", ja: "「{ssid}」を削除できませんでした", pt: "Não foi possível esquecer “{ssid}”", zh: "无法忘记“{ssid}”") });
-    read_nets();
+    read_nets_soon(false);
 }
 
 unsafe fn wifi_connect(profile: &str, g: &windows_sys::core::GUID) {
@@ -453,6 +492,7 @@ fn onoff(b: Option<bool>) -> String {
 impl qp::Host for Live {
     fn tick(&mut self, wifi_page: bool) {
         self.take_audio();
+        take_nets();
         // SAFETY: reads on the bar's thread; the reads and the clock are what the old flyout did every second.
         unsafe {
             let now = now_ms();
@@ -461,7 +501,7 @@ impl qp::Host for Live {
             }
             self.last = now;
             if wifi_page {
-                read_nets();
+                read_nets_soon(false);
             } else {
                 crate::quick::refresh();
                 if now.saturating_sub(self.audio_at) >= 3000 {
@@ -633,8 +673,7 @@ impl qp::Host for Live {
     }
 
     fn volume(&mut self, percent: i32) {
-        // SAFETY: the master volume of the default endpoint.
-        unsafe { set_volume(percent) }
+        set_volume_soon(percent);
     }
 
     fn mute(&mut self) {
@@ -660,7 +699,7 @@ impl qp::Host for Live {
         // the screen follows the drag, not only the release: each new level is written as the knob passes it (#560)
         let v = percent.clamp(1, 100);
         if BRIGHT.swap(v, Relaxed) != v || done {
-            set_brightness();
+            set_brightness(v);
         }
     }
 
@@ -681,11 +720,7 @@ impl qp::Host for Live {
 
     /// Asks every adapter to look around and reads what they know now; the page's 1 s tick then shows what the scan finds.
     fn wifi_scan(&mut self) {
-        // SAFETY: WLAN calls on the bar's thread.
-        unsafe {
-            for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null()));
-            read_nets();
-        }
+        read_nets_soon(true);
         // SAFETY: the clock.
         self.last = unsafe { now_ms() };
     }
@@ -829,7 +864,7 @@ unsafe fn build(key: i32, page: qp::Page) -> Option<(Box<dyn ui::panel::Content>
 /// What the panel needs read before it opens (its size depends on the brightness row).
 unsafe fn prepare() {
     read_brightness();
-    read_nets();
+    read_nets_soon(false);
     crate::quick::refresh();
 }
 

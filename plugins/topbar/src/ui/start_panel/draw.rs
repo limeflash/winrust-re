@@ -415,11 +415,21 @@ impl StartPanel {
                 if r.x + r.w < g.x || r.x > g.x + g.w {
                     continue;
                 }
+                // once it is let go the apps are in their new order: nothing is left to slide
+                let dur = if self.drag.as_ref().is_some_and(|d| d.live) { 180 } else { 0 };
+                let r = r.shift(f.tween(i as i32, 8, self.aside(i) * 10.0, dur, EASE), 0.0);
                 // `itA`: each app rises 10 px into place, a row after a row and a column after a column
                 let k = i % per;
                 let (row, col) = if flat { (18, 5) } else { (30, 8) };
                 let rise = rise_since(f.now, t0, 30 + (k / self.lay.cols) as u32 * row + (k % self.lay.cols) as u32 * col, 300, SNAP, 10.0, 0.94);
                 rise.draw(c, (r.cx(), r.cy()), |c| self.draw_cell(c, f, i, r, accent));
+            }
+            // where the app in the hand would stand: a line between the two that make room for it
+            if let Some(Drop::Gap(i, after)) = self.drag.as_ref().filter(|d| d.live).and_then(|d| d.over) {
+                let r = self.lay.cell(i, page);
+                let x = (r.x + if after { r.w } else { 0.0 }).clamp(g.x + 1.5, g.x + g.w - 1.5);
+                let (y, h) = if flat { (r.y + 12.0, super::compact::TILE_C) } else { (r.y + 9.0, TILE) };
+                c.fill(Rect::new(x - 1.5, y, 3.0, h), 1.5, accent.accent_text());
             }
         });
     }

@@ -62,6 +62,7 @@ mod restore_probe;
 mod workspace_probe;
 mod wins;
 mod wmi;
+mod latest; // a dragged level is written by a worker, the newest value only
 mod render;
 mod selftest;
 mod bars;
@@ -922,6 +923,7 @@ fn run() {
             apps::warm_start();
         });
         qs::read_audio_soon(); // quick settings opens with the sound devices already read
+        qs::read_nets_soon(false); // and with the networks
         thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs while the Game profile is on
         thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
         let hi = GetModuleHandleW(null());

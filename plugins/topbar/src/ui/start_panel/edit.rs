@@ -119,8 +119,42 @@ impl StartPanel {
             }
             Drop::NewTab => self.start_tab(Some(app)),
             Drop::Cell(i) => self.merge_into(i, app),
+            Drop::Gap(i, after) => self.move_beside(&id, i, after),
             Drop::Edge(_) => {}
         }
+    }
+
+    /// The app goes beside cell `i` of the list that is shown: before it, or after it.
+    fn move_beside(&mut self, id: &str, i: usize, after: bool) {
+        let Some(t) = self.tab else { return self.move_in_all(id, i, after) };
+        let slot = match self.cells.get(i) {
+            Some(Cell::App(a)) => self.tabs.slot_of(t, &key_of(a)),
+            Some(Cell::Folder { slot, .. }) => Some(*slot),
+            None => None,
+        };
+        if let Some(slot) = slot
+            && self.tabs.move_in_tab(t, id, slot + usize::from(after))
+        {
+            self.fill();
+        }
+    }
+
+    /// [`StartPanel::move_beside`] in "All apps": the order of every app is the user's from then on.
+    fn move_in_all(&mut self, id: &str, i: usize, after: bool) {
+        // a folder stands where the first of its apps does
+        let at = |a: &App| self.index.get(&key_of(a).to_lowercase()).copied();
+        let beside = match self.cells.get(i) {
+            Some(Cell::App(a)) => at(a),
+            Some(Cell::Folder { apps, .. }) => apps.iter().filter_map(at).min(),
+            None => None,
+        };
+        let (Some(from), Some(beside)) = (self.index.get(&id.to_lowercase()).copied(), beside) else { return };
+        let to = beside + usize::from(after);
+        let app = self.base.remove(from);
+        self.base.insert(if to > from { to - 1 } else { to }, app);
+        self.tabs.set_order(self.base_order());
+        self.reindex();
+        self.fill();
     }
 
     /// The app of the open folder that was dragged is let go over place `to`: it stands there, and the order is kept. (A folder of

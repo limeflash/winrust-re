@@ -275,6 +275,7 @@ pub(crate) fn refresh_status() {
     unsafe { badges::refresh() };
     let n = TICK.get();
     TICK.set(n + 1);
+    take_net();
     unsafe {
         let mut p: SYSTEM_POWER_STATUS = zeroed();
         let ok = GetSystemPowerStatus(&mut p) != 0 && p.BatteryFlag & 128 == 0 && p.BatteryLifePercent <= 100;
@@ -304,8 +305,10 @@ pub(crate) fn refresh_status() {
         if announce_due(n) && (n < 60 || TAPPS.with_borrow(|t| t.is_empty())) {
             announce();
         }
-        if n.is_multiple_of(3) {
-            read_wifi();
+        if n == 0 {
+            show_net(read_net()); // the bar's first picture has it
+        } else if n.is_multiple_of(3) {
+            read_net_soon();
         }
     }
     unsafe {

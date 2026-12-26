@@ -113,11 +113,7 @@ impl Canvas<'_> {
                 }) else {
                     return;
                 };
-                let dev = self.dev();
-                if dev.shadows.len() > 16 {
-                    dev.shadows.clear();
-                }
-                dev.shadows.insert(key, (b.clone(), pad));
+                super::keep_shadow(self.dev(), key, &b, pad);
                 b
             }
         };
